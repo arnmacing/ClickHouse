@@ -481,3 +481,15 @@
 	path = contrib/gdeflate
 	url = https://github.com/ClickHouse/libdeflate.git
 	branch = gdeflate
+[submodule "contrib/pdx"]
+	path = contrib/pdx
+	url = https://github.com/cwida/PDX.git
+[submodule "contrib/superkmeans"]
+	path = contrib/superkmeans
+	url = https://github.com/lkuffo/SuperKMeans.git
+[submodule "contrib/eigen"]
+	path = contrib/eigen
+	url = https://github.com/eigen-mirror/eigen.git
+[submodule "contrib/numkong"]
+	path = contrib/numkong
+	url = https://github.com/ashvardanian/NumKong.git
