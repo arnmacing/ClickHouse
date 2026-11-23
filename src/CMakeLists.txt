@@ -421,6 +421,13 @@ if (ARCH_AMD64 AND X86_ARCH_LEVEL VERSION_GREATER_EQUAL 3)
     set_source_files_properties(Storages/StorageGenerateRandom.cpp PROPERTIES COMPILE_FLAGS "-march=x86-64-v2")
 endif()
 
+if (TARGET ch_contrib::pdx)
+    # SuperKMeans (pulled in by cwida/PDX) asks for loop vectorization with `#pragma clang loop vectorize(enable)`. When the
+    # optimizer declines (e.g. in debug builds), clang reports -Wpass-failed, which -Werror turns into an error. The remark
+    # is not about this code, and the SYSTEM include does not silence backend diagnostics.
+    set_source_files_properties(Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.cpp PROPERTIES COMPILE_FLAGS "-Wno-pass-failed")
+endif()
+
 add_object_library(clickhouse_storages_mysql Storages/MySQL)
 add_object_library(clickhouse_storages_distributed Storages/Distributed)
 add_object_library(clickhouse_storages_mergetree Storages/MergeTree)

@@ -1,0 +1,22 @@
+L2Distance
+exact scan finds the planted neighbours
+1
+index finds the planted neighbours, all clusters probed
+1
+index finds the planted neighbours, default number of probes
+1
+recall@10 on random data, all clusters probed
+1
+index used
+1
+cosineDistance
+exact scan finds the planted neighbours
+1
+index finds the planted neighbours, all clusters probed
+1
+index finds the planted neighbours, default number of probes
+1
+recall@10 on random data, all clusters probed
+1
+index used
+1

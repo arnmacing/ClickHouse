@@ -4,12 +4,10 @@
 
 #if USE_USEARCH
 
-#if USE_PDX
-#include <Storages/MergeTree/VectorSimilarity/PdxBondIndex.h>
-#endif
-
 #include <Storages/MergeTree/MergeTreeIndices.h>
+#include <Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.h>
 #include <Common/Logger.h>
+#include <optional>
 #include <vector>
 
 #include <usearch/index_dense.hpp>
@@ -19,12 +17,6 @@ namespace DB
 
 class ReadBuffer;
 class WriteBuffer;
-
-enum class VectorSimilarityMethod : UInt8
-{
-    HNSW = 0,
-    PDX = 1,
-};
 
 /// Defaults for HNSW parameters. Instead of using the default parameters provided by USearch (default_connectivity(),
 /// default_expansion_add(), default_expansion_search()), we experimentally came up with our own default parameters. They provide better
@@ -82,6 +74,8 @@ public:
 using USearchIndexWithSerializationPtr = std::shared_ptr<USearchIndexWithSerialization>;
 
 
+/// A granule holds either an HNSW index (method `hnsw`) or a PDX granule index (methods `pdx` and `pdx_bond`, see
+/// `IPdxGranuleIndex`). The PDX members exist in every build; they stay empty without `USE_PDX`.
 struct MergeTreeIndexGranuleVectorSimilarity final : public IMergeTreeIndexGranule
 {
     MergeTreeIndexGranuleVectorSimilarity(
@@ -89,7 +83,8 @@ struct MergeTreeIndexGranuleVectorSimilarity final : public IMergeTreeIndexGranu
         VectorSimilarityMethod method_,
         unum::usearch::metric_kind_t metric_kind_,
         unum::usearch::scalar_kind_t scalar_kind_,
-        UsearchHnswParams usearch_hnsw_params_);
+        UsearchHnswParams usearch_hnsw_params_,
+        const PdxIndexParams & pdx_params_);
 
     MergeTreeIndexGranuleVectorSimilarity(
         const String & index_name_,
@@ -97,12 +92,9 @@ struct MergeTreeIndexGranuleVectorSimilarity final : public IMergeTreeIndexGranu
         unum::usearch::metric_kind_t metric_kind_,
         unum::usearch::scalar_kind_t scalar_kind_,
         UsearchHnswParams usearch_hnsw_params_,
-        USearchIndexWithSerializationPtr hnsw_index_
-#if USE_PDX
-        ,
-        std::shared_ptr<PDXBond::PDXIndexF32> pdx_index_
-#endif
-        );
+        const PdxIndexParams & pdx_params_,
+        USearchIndexWithSerializationPtr hnsw_index_,
+        PdxGranuleIndexPtr pdx_index_);
 
     ~MergeTreeIndexGranuleVectorSimilarity() override = default;
 
@@ -118,15 +110,16 @@ struct MergeTreeIndexGranuleVectorSimilarity final : public IMergeTreeIndexGranu
     const unum::usearch::metric_kind_t metric_kind;
     const unum::usearch::scalar_kind_t scalar_kind;
     const UsearchHnswParams usearch_hnsw_params;
+    const PdxIndexParams pdx_params;
     USearchIndexWithSerializationPtr hnsw_index;
-#if USE_PDX
-    std::shared_ptr<PDXBond::PDXIndexF32> pdx_index;
-#endif
+    PdxGranuleIndexPtr pdx_index;
 
     LoggerPtr logger = getLogger("VectorSimilarityIndex");
 
 private:
-    static constexpr UInt64 FILE_FORMAT_VERSION = 2;
+    /// Version 1: HNSW only, no method tag. Version 2: the intermediate format of the PDX prototype (rejected).
+    /// Version 3: `UInt64 version, UInt8 method, UInt64 dimensions, payload of the method`.
+    static constexpr UInt64 FILE_FORMAT_VERSION = 3;
 };
 
 
@@ -139,7 +132,8 @@ struct MergeTreeIndexAggregatorVectorSimilarity final : IMergeTreeIndexAggregato
         UInt64 dimensions_,
         unum::usearch::metric_kind_t metric_kind_,
         unum::usearch::scalar_kind_t scalar_kind_,
-        UsearchHnswParams usearch_hnsw_params_);
+        UsearchHnswParams usearch_hnsw_params_,
+        const PdxIndexParams & pdx_params_);
 
     ~MergeTreeIndexAggregatorVectorSimilarity() override = default;
 
@@ -154,12 +148,12 @@ struct MergeTreeIndexAggregatorVectorSimilarity final : IMergeTreeIndexAggregato
     const unum::usearch::metric_kind_t metric_kind;
     const unum::usearch::scalar_kind_t scalar_kind;
     const UsearchHnswParams usearch_hnsw_params;
+    const PdxIndexParams pdx_params;
     USearchIndexWithSerializationPtr hnsw_index;
-#if USE_PDX
+    /// The PDX methods build the granule index from all its vectors at once in `getGranuleAndReset`, so the vectors are
+    /// accumulated here (row-major, `pdx_rows` x `dimensions` floats).
     std::vector<float> pdx_embeddings;
     size_t pdx_rows = 0;
-    std::shared_ptr<PDXBond::PDXIndexF32> pdx_index;
-#endif
 };
 
 
@@ -171,6 +165,7 @@ public:
         const String & index_column_,
         VectorSimilarityMethod method_,
         unum::usearch::metric_kind_t metric_kind_,
+        const PdxIndexParams & pdx_params_,
         ContextPtr context);
 
     ~MergeTreeIndexConditionVectorSimilarity() override = default;
@@ -185,10 +180,16 @@ private:
     const String index_column;
     const VectorSimilarityMethod method;
     const unum::usearch::metric_kind_t metric_kind;
+    const PdxIndexParams pdx_params;
     const size_t expansion_search;
     const float index_fetch_multiplier;
     const size_t max_limit;
     const bool is_rescoring;
+    /// Setting `vector_search_pdx_n_probe`, 0: from the index definition.
+    const UInt32 pdx_n_probe;
+    /// The reference vector transformed for the PDX methods, prepared once per query in the constructor (the condition
+    /// is shared between the granules and stays const). Empty if the index does not apply to the query.
+    std::optional<PdxPreparedQuery> pdx_query;
 };
 
 
@@ -202,7 +203,8 @@ public:
         UInt64 dimensions_,
         unum::usearch::metric_kind_t metric_kind_,
         unum::usearch::scalar_kind_t scalar_kind_,
-        UsearchHnswParams usearch_hnsw_params_);
+        UsearchHnswParams usearch_hnsw_params_,
+        const PdxIndexParams & pdx_params_);
 
     ~MergeTreeIndexVectorSimilarity() override = default;
 
@@ -218,6 +220,7 @@ private:
     const unum::usearch::metric_kind_t metric_kind;
     const unum::usearch::scalar_kind_t scalar_kind;
     const UsearchHnswParams usearch_hnsw_params;
+    const PdxIndexParams pdx_params;
 };
 
 }

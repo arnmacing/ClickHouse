@@ -10402,6 +10402,14 @@ SELECT queries with LIMIT bigger than this setting cannot use vector similarity 
 The size of the dynamic candidate list when searching the vector similarity index, also known as 'ef_search'.
 )", 0, \
         {"24.10", 64, 256, "New setting. Previously, the value was optionally specified in CREATE INDEX and 64 by default."}) \
+    DECLARE(UInt64, vector_search_pdx_n_probe, 0, R"(
+The number of nearest clusters a search probes in every granule of a vector similarity index with method `pdx` (an IVF index).
+0 means the value from the index definition (the optional fourth argument of `vector_similarity('pdx', ...)`) and, if the
+definition does not give one either, 5% of the clusters of the granule, at least one. Values greater than the number of
+clusters of a granule probe all of them. Granules with fewer than 2048 vectors consist of a single cluster. The setting is
+ignored by the methods `hnsw` and `pdx_bond`.
+)", 0, \
+        {"26.11", 0, 0, "New setting for the number of clusters the `pdx` vector similarity index probes per granule."}) \
     DECLARE(Bool, vector_search_with_rescoring, false, R"(
 If ClickHouse performs rescoring for queries that use the vector similarity index.
 Without rescoring, the vector similarity index returns the rows containing the best matches directly.

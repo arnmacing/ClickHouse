@@ -55,6 +55,7 @@ namespace Setting
     extern const SettingsUInt64 hnsw_candidate_list_size_for_search;
     extern const SettingsFloat vector_search_index_fetch_multiplier;
     extern const SettingsUInt64 max_limit_for_vector_search_queries;
+    extern const SettingsUInt64 vector_search_pdx_n_probe;
     extern const SettingsBool vector_search_with_rescoring;
 }
 
@@ -83,8 +84,14 @@ std::set<String> methods()
     std::set<String> result = {"hnsw"};
 #if USE_PDX
     result.insert("pdx");
+    result.insert("pdx_bond");
 #endif
     return result;
+}
+
+bool isPdxMethod(VectorSimilarityMethod method)
+{
+    return method == VectorSimilarityMethod::PDX || method == VectorSimilarityMethod::PDX_BOND;
 }
 
 /// Maps from user-facing name to internal name
@@ -134,6 +141,8 @@ VectorSimilarityMethod methodFromString(const String & method)
         return VectorSimilarityMethod::HNSW;
     if (method == "pdx")
         return VectorSimilarityMethod::PDX;
+    if (method == "pdx_bond")
+        return VectorSimilarityMethod::PDX_BOND;
 
     throw Exception(ErrorCodes::INCORRECT_DATA, "Unknown vector similarity method {}", method);
 }
@@ -146,64 +155,24 @@ String methodToString(VectorSimilarityMethod method)
             return "hnsw";
         case VectorSimilarityMethod::PDX:
             return "pdx";
+        case VectorSimilarityMethod::PDX_BOND:
+            return "pdx_bond";
     }
     std::unreachable();
 }
 
-#if USE_PDX
-PDXBond::DistanceMetric getPdxDistanceMetric(unum::usearch::metric_kind_t metric_kind)
+PdxMetricKind getPdxMetricKind(unum::usearch::metric_kind_t metric_kind)
 {
     switch (metric_kind)
     {
         case unum::usearch::metric_kind_t::l2sq_k:
-            return PDXBond::DistanceMetric::L2SQ;
+            return PdxMetricKind::L2SQ;
         case unum::usearch::metric_kind_t::cos_k:
-            return PDXBond::DistanceMetric::COSINE;
+            return PdxMetricKind::COSINE;
         default:
-            throw Exception(ErrorCodes::INCORRECT_DATA, "PDX supports only L2Distance and cosineDistance");
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Vector similarity methods 'pdx' and 'pdx_bond' support only L2Distance and cosineDistance");
     }
 }
-
-std::shared_ptr<PDXBond::PDXIndexF32> createPDXIndex(UInt64 dimensions, unum::usearch::metric_kind_t metric_kind)
-{
-    if (dimensions == 0 || dimensions > PDXBond::PDX_MAX_DIMS)
-    {
-        throw Exception(
-            ErrorCodes::INCORRECT_DATA,
-            "PDX supports dimensions from 1 up to {}, got {}",
-            PDXBond::PDX_MAX_DIMS,
-            dimensions);
-    }
-
-    PDXBond::PDXIndexConfig config;
-    config.num_dimensions = static_cast<uint32_t>(dimensions);
-    config.distance_metric = getPdxDistanceMetric(metric_kind);
-
-    return std::make_shared<PDXBond::PDXIndexF32>(config);
-}
-
-void serializePDXIndex(std::shared_ptr<PDXBond::PDXIndexF32> index, WriteBuffer & ostr)
-{
-    if (!index)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Attempt to serialize empty PDX index");
-
-    index->serialize([&](const char * data, size_t size) { ostr.write(data, size); });
-}
-
-std::shared_ptr<PDXBond::PDXIndexF32> deserializePDXIndex(
-    ReadBuffer & istr,
-    UInt64 dimensions,
-    unum::usearch::metric_kind_t metric_kind)
-{
-    auto index = createPDXIndex(dimensions, metric_kind);
-
-    std::string error;
-    if (!index->deserialize([&](char * data, size_t size) { istr.readStrict(data, size); }, error))
-        throw Exception(ErrorCodes::INCORRECT_DATA, "Vector similarity index could not be loaded: {}. Please drop the index and create it again.", error);
-
-    return index;
-}
-#endif
 }
 
 USearchIndexWithSerialization::USearchIndexWithSerialization(
@@ -313,19 +282,17 @@ MergeTreeIndexGranuleVectorSimilarity::MergeTreeIndexGranuleVectorSimilarity(
     VectorSimilarityMethod method_,
     unum::usearch::metric_kind_t metric_kind_,
     unum::usearch::scalar_kind_t scalar_kind_,
-    UsearchHnswParams usearch_hnsw_params_)
+    UsearchHnswParams usearch_hnsw_params_,
+    const PdxIndexParams & pdx_params_)
     : MergeTreeIndexGranuleVectorSimilarity(
         index_name_,
         method_,
         metric_kind_,
         scalar_kind_,
         usearch_hnsw_params_,
-        nullptr
-#if USE_PDX
-        ,
-        nullptr
-#endif
-    )
+        pdx_params_,
+        nullptr,
+        nullptr)
 {
 }
 
@@ -335,21 +302,17 @@ MergeTreeIndexGranuleVectorSimilarity::MergeTreeIndexGranuleVectorSimilarity(
     unum::usearch::metric_kind_t metric_kind_,
     unum::usearch::scalar_kind_t scalar_kind_,
     UsearchHnswParams usearch_hnsw_params_,
-    USearchIndexWithSerializationPtr hnsw_index_
-#if USE_PDX
-    ,
-    std::shared_ptr<PDXBond::PDXIndexF32> pdx_index_
-#endif
-    )
+    const PdxIndexParams & pdx_params_,
+    USearchIndexWithSerializationPtr hnsw_index_,
+    PdxGranuleIndexPtr pdx_index_)
     : index_name(index_name_)
     , method(method_)
     , metric_kind(metric_kind_)
     , scalar_kind(scalar_kind_)
     , usearch_hnsw_params(usearch_hnsw_params_)
+    , pdx_params(pdx_params_)
     , hnsw_index(std::move(hnsw_index_))
-#if USE_PDX
     , pdx_index(std::move(pdx_index_))
-#endif
 {
 }
 
@@ -358,11 +321,7 @@ bool MergeTreeIndexGranuleVectorSimilarity::empty() const
     if (method == VectorSimilarityMethod::HNSW)
         return !hnsw_index || hnsw_index->size() == 0;
 
-#if USE_PDX
     return !pdx_index;
-#else
-    return true;
-#endif
 }
 
 size_t MergeTreeIndexGranuleVectorSimilarity::memoryUsageBytes() const
@@ -370,11 +329,7 @@ size_t MergeTreeIndexGranuleVectorSimilarity::memoryUsageBytes() const
     if (method == VectorSimilarityMethod::HNSW)
         return hnsw_index->memoryUsageBytes();
 
-#if USE_PDX
-    return pdx_index ? pdx_index->getInMemorySizeInBytes() : 0;
-#else
-    return 0;
-#endif
+    return pdx_index ? pdx_index->memoryUsageBytes() : 0;
 }
 
 void MergeTreeIndexGranuleVectorSimilarity::serializeBinary(WriteBuffer & ostr) const
@@ -396,22 +351,17 @@ void MergeTreeIndexGranuleVectorSimilarity::serializeBinary(WriteBuffer & ostr) 
         auto statistics = hnsw_index->getStatistics();
         LOG_TRACE(logger, "Wrote vector similarity index (method={}): {}", methodToString(method), statistics.toString());
     }
-#if USE_PDX
-    else if (method == VectorSimilarityMethod::PDX)
+    else
     {
-        writeIntBinary(static_cast<UInt64>(pdx_index->getNumDimensions()), ostr);
-        serializePDXIndex(pdx_index, ostr);
+        /// `empty` checked above that the PDX index exists.
+        writeIntBinary(static_cast<UInt64>(pdx_index->dimensions()), ostr);
+        pdx_index->serialize(ostr);
         LOG_TRACE(
             logger,
             "Wrote vector similarity index (method={}, dimensions={}, vectors={})",
             methodToString(method),
-            pdx_index->getNumDimensions(),
-            pdx_index->getNumVectors());
-    }
-#endif
-    else
-    {
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported vector similarity method {}", static_cast<UInt64>(static_cast<UInt8>(method)));
+            pdx_index->dimensions(),
+            pdx_index->numVectors());
     }
 }
 
@@ -421,6 +371,11 @@ void MergeTreeIndexGranuleVectorSimilarity::deserializeBinary(ReadBuffer & istr,
 
     UInt64 file_version = 0;
     readIntBinary(file_version, istr);
+    if (file_version == 2)
+        throw Exception(
+            ErrorCodes::FORMAT_VERSION_TOO_OLD,
+            "Vector similarity index could not be loaded because it was written in the intermediate format version 2 of the PDX prototype (current version: {}). Please drop the index and create it again.",
+            FILE_FORMAT_VERSION);
     if (file_version != 1 && file_version != FILE_FORMAT_VERSION)
         throw Exception(
             ErrorCodes::FORMAT_VERSION_TOO_OLD,
@@ -429,12 +384,13 @@ void MergeTreeIndexGranuleVectorSimilarity::deserializeBinary(ReadBuffer & istr,
         /// More fancy error handling would be: Set a flag on the index that it failed to load. During usage return all granules, i.e.
         /// behave as if the index does not exist. Since format changes are expected to happen only rarely and it is "only" an index, keep it simple for now.
 
+    /// Version 1 has no method tag: it is always HNSW.
     auto persisted_method = VectorSimilarityMethod::HNSW;
-    if (file_version >= 2)
+    if (file_version >= 3)
     {
         UInt8 method_raw = 0;
         readIntBinary(method_raw, istr);
-        if (method_raw > static_cast<UInt8>(VectorSimilarityMethod::PDX))
+        if (method_raw > static_cast<UInt8>(VectorSimilarityMethod::PDX_BOND))
             throw Exception(ErrorCodes::INCORRECT_DATA, "Unknown vector similarity method tag {}", static_cast<UInt64>(method_raw));
         persisted_method = static_cast<VectorSimilarityMethod>(method_raw);
     }
@@ -457,21 +413,24 @@ void MergeTreeIndexGranuleVectorSimilarity::deserializeBinary(ReadBuffer & istr,
         auto statistics = hnsw_index->getStatistics();
         LOG_TRACE(logger, "Loaded vector similarity index (method={}): {}", methodToString(method), statistics.toString());
     }
-#if USE_PDX
-    else if (method == VectorSimilarityMethod::PDX)
+    else
     {
-        pdx_index = deserializePDXIndex(istr, dimensions, metric_kind);
+#if USE_PDX
+        if (dimensions != pdx_params.dimensions)
+            throw Exception(
+                ErrorCodes::INCORRECT_DATA,
+                "Vector similarity index granule has {} dimensions but the index definition has {}. Please drop the index and create it again.",
+                dimensions, pdx_params.dimensions);
+        pdx_index = loadPdxGranuleIndex(method, pdx_params, istr);
         LOG_TRACE(
             logger,
             "Loaded vector similarity index (method={}, dimensions={}, vectors={})",
             methodToString(method),
-            pdx_index->getNumDimensions(),
-            pdx_index->getNumVectors());
-    }
+            pdx_index->dimensions(),
+            pdx_index->numVectors());
+#else
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "PDX support is not compiled");
 #endif
-    else
-    {
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported vector similarity method {}", static_cast<UInt64>(static_cast<UInt8>(method)));
     }
 }
 
@@ -482,7 +441,8 @@ MergeTreeIndexAggregatorVectorSimilarity::MergeTreeIndexAggregatorVectorSimilari
     UInt64 dimensions_,
     unum::usearch::metric_kind_t metric_kind_,
     unum::usearch::scalar_kind_t scalar_kind_,
-    UsearchHnswParams usearch_hnsw_params_)
+    UsearchHnswParams usearch_hnsw_params_,
+    const PdxIndexParams & pdx_params_)
     : index_name(index_name_)
     , index_sample_block(index_sample_block_)
     , method(method_)
@@ -490,6 +450,7 @@ MergeTreeIndexAggregatorVectorSimilarity::MergeTreeIndexAggregatorVectorSimilari
     , metric_kind(metric_kind_)
     , scalar_kind(scalar_kind_)
     , usearch_hnsw_params(usearch_hnsw_params_)
+    , pdx_params(pdx_params_)
 {
 }
 
@@ -498,13 +459,8 @@ bool MergeTreeIndexAggregatorVectorSimilarity::empty() const
     if (method == VectorSimilarityMethod::HNSW)
         return !hnsw_index || hnsw_index->size() == 0;
 
-#if USE_PDX
-    /// PDX index is materialized lazily in getGranuleAndReset(), so emptiness must be
-    /// checked against accumulated embeddings, not against pdx_index pointer.
-    return pdx_rows == 0 && pdx_embeddings.empty() && !pdx_index;
-#else
-    return true;
-#endif
+    /// The PDX index is built in `getGranuleAndReset`, so emptiness is a matter of the accumulated vectors.
+    return pdx_rows == 0;
 }
 
 MergeTreeIndexGranulePtr MergeTreeIndexAggregatorVectorSimilarity::getGranuleAndReset()
@@ -512,42 +468,22 @@ MergeTreeIndexGranulePtr MergeTreeIndexAggregatorVectorSimilarity::getGranuleAnd
     if (method == VectorSimilarityMethod::HNSW)
     {
         auto granule = std::make_shared<MergeTreeIndexGranuleVectorSimilarity>(
-            index_name,
-            method,
-            metric_kind,
-            scalar_kind,
-            usearch_hnsw_params,
-            hnsw_index
-#if USE_PDX
-            ,
-            nullptr
-#endif
-        );
+            index_name, method, metric_kind, scalar_kind, usearch_hnsw_params, pdx_params, hnsw_index, nullptr);
         hnsw_index = nullptr;
         return granule;
     }
 
 #if USE_PDX
-    if (!pdx_index && !pdx_embeddings.empty())
-    {
-        pdx_index = createPDXIndex(dimensions, metric_kind);
-        pdx_index->buildIndex(pdx_embeddings.data(), pdx_rows);
-    }
-
-    auto granule = std::make_shared<MergeTreeIndexGranuleVectorSimilarity>(
-        index_name,
-        method,
-        metric_kind,
-        scalar_kind,
-        usearch_hnsw_params,
-        nullptr,
-        pdx_index);
-    pdx_index = nullptr;
-    pdx_embeddings.clear();
+    PdxGranuleIndexPtr pdx_index;
+    if (pdx_rows > 0)
+        pdx_index = buildPdxGranuleIndex(method, pdx_params, std::move(pdx_embeddings), pdx_rows);
+    pdx_embeddings = {};
     pdx_rows = 0;
-    return granule;
+
+    return std::make_shared<MergeTreeIndexGranuleVectorSimilarity>(
+        index_name, method, metric_kind, scalar_kind, usearch_hnsw_params, pdx_params, nullptr, std::move(pdx_index));
 #else
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "PDX method is not available");
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "PDX support is not compiled");
 #endif
 }
 
@@ -788,15 +724,16 @@ void MergeTreeIndexAggregatorVectorSimilarity::update(const Block & block, size_
             throw Exception(ErrorCodes::INCORRECT_DATA, "Size of vector similarity index would exceed 4 billion entries");
     }
 #if USE_PDX
-    else if (method == VectorSimilarityMethod::PDX)
+    else
     {
+        /// Row ids of the PDX indexes are 32-bit
         if (pdx_rows + rows > std::numeric_limits<UInt32>::max())
             throw Exception(ErrorCodes::INCORRECT_DATA, "Size of vector similarity index would exceed 4 billion entries");
     }
 #else
     else
     {
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "PDX method is not available");
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "PDX support is not compiled");
     }
 #endif
 
@@ -830,7 +767,6 @@ void MergeTreeIndexAggregatorVectorSimilarity::update(const Block & block, size_
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected data type Array(Float*)");
 
         pdx_rows += rows;
-        pdx_index = nullptr;
     }
 #endif
 
@@ -843,15 +779,18 @@ MergeTreeIndexConditionVectorSimilarity::MergeTreeIndexConditionVectorSimilarity
     const String & index_column_,
     VectorSimilarityMethod method_,
     unum::usearch::metric_kind_t metric_kind_,
+    const PdxIndexParams & pdx_params_,
     ContextPtr context)
     : parameters(parameters_)
     , index_column(index_column_)
     , method(method_)
     , metric_kind(metric_kind_)
+    , pdx_params(pdx_params_)
     , expansion_search(context->getSettingsRef()[Setting::hnsw_candidate_list_size_for_search])
     , index_fetch_multiplier(context->getSettingsRef()[Setting::vector_search_index_fetch_multiplier])
     , max_limit(context->getSettingsRef()[Setting::max_limit_for_vector_search_queries])
     , is_rescoring(context->getSettingsRef()[Setting::vector_search_with_rescoring])
+    , pdx_n_probe(static_cast<UInt32>(std::min<UInt64>(context->getSettingsRef()[Setting::vector_search_pdx_n_probe], std::numeric_limits<UInt32>::max())))
 {
     static constexpr auto MIN_INDEX_FETCH_MULTIPLIER = 1.0f;
     static constexpr auto MAX_INDEX_FETCH_MULTIPLIER = 1000.0f;
@@ -863,6 +802,23 @@ MergeTreeIndexConditionVectorSimilarity::MergeTreeIndexConditionVectorSimilarity
         || index_fetch_multiplier < MIN_INDEX_FETCH_MULTIPLIER || index_fetch_multiplier > MAX_INDEX_FETCH_MULTIPLIER
         || (parameters && !std::isfinite(static_cast<double>(index_fetch_multiplier) * static_cast<double>(parameters->limit))))
             throw Exception(ErrorCodes::INVALID_SETTING_VALUE, "Setting 'vector_search_index_fetch_multiplier' must be greater or equal to {} and less or equal to {}", MIN_INDEX_FETCH_MULTIPLIER, MAX_INDEX_FETCH_MULTIPLIER);
+
+#if USE_PDX
+    /// The PDX methods search with a transformed reference vector; it is prepared once here instead of once per granule.
+    /// A reference vector of the wrong size is reported in calculateApproximateNearestNeighbors, like for HNSW.
+    if (isPdxMethod(method) && !alwaysUnknownOrTrue() && parameters->reference_vector.size() == pdx_params.dimensions)
+    {
+        checkVectorIsSane(
+            parameters->reference_vector.data(), parameters->reference_vector.size(),
+            unum::usearch::scalar_kind_t::f32_k, ErrorCodes::INCORRECT_QUERY, "reference vector in the SELECT query");
+
+        std::vector<float> reference_vector(parameters->reference_vector.size());
+        for (size_t i = 0; i < reference_vector.size(); ++i)
+            reference_vector[i] = static_cast<float>(parameters->reference_vector[i]);
+
+        pdx_query = preparePdxQuery(method, pdx_params, reference_vector);
+    }
+#endif
 }
 
 bool MergeTreeIndexConditionVectorSimilarity::mayBeTrueOnGranule(MergeTreeIndexGranulePtr, const UpdatePartialDisjunctionResultFn & /*update_partial_disjunction_result_fn*/) const
@@ -949,39 +905,32 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
         ProfileEvents::increment(ProfileEvents::USearchSearchVisitedMembers, search_result.visited_members);
         ProfileEvents::increment(ProfileEvents::USearchSearchComputedDistances, search_result.computed_distances);
     }
-#if USE_PDX
     else
     {
+#if USE_PDX
         if (!granule->pdx_index)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "PDX index is not initialized");
 
-        if (parameters->reference_vector.size() != granule->pdx_index->getNumDimensions())
+        if (parameters->reference_vector.size() != granule->pdx_index->dimensions())
             throw Exception(ErrorCodes::INCORRECT_QUERY, "The dimension of the reference vector in the query ({}) does not match the dimension in the index ({})",
-                parameters->reference_vector.size(), granule->pdx_index->getNumDimensions());
+                parameters->reference_vector.size(), granule->pdx_index->dimensions());
 
-        std::vector<float> reference_vector(parameters->reference_vector.size());
-        for (size_t i = 0; i < parameters->reference_vector.size(); ++i)
-            reference_vector[i] = static_cast<float>(parameters->reference_vector[i]);
+        if (!pdx_query)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The reference vector was not prepared for the PDX search");
 
-        PDXBond::SearchStats search_stats;
-        auto search_result = granule->pdx_index->search(reference_vector.data(), limit, &search_stats);
+        PdxSearchRequest request{.query = *pdx_query, .k = limit, .n_probe = pdx_n_probe};
+        PdxSearchStats stats;
+        result = granule->pdx_index->search(request, stats);
+        if (!parameters->return_distances)
+            result.distances.reset();
 
         ProfileEvents::increment(ProfileEvents::PDXSearchCount);
-        ProfileEvents::increment(ProfileEvents::PDXSearchScannedValues, search_stats.scanned_values);
-        ProfileEvents::increment(ProfileEvents::PDXSearchPrunedVectors, search_stats.pruned_vectors);
-
-        result.rows.reserve(search_result.size());
-        if (parameters->return_distances)
-            result.distances.emplace();
-
-        for (const auto & candidate : search_result)
-        {
-            result.rows.emplace_back(candidate.index);
-            if (result.distances)
-                result.distances->emplace_back(candidate.distance);
-        }
-    }
+        ProfileEvents::increment(ProfileEvents::PDXSearchScannedValues, stats.scanned_values);
+        ProfileEvents::increment(ProfileEvents::PDXSearchPrunedVectors, stats.pruned_vectors);
+#else
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "PDX support is not compiled");
 #endif
+    }
 
     return result;
 }
@@ -993,24 +942,26 @@ MergeTreeIndexVectorSimilarity::MergeTreeIndexVectorSimilarity(
     UInt64 dimensions_,
     unum::usearch::metric_kind_t metric_kind_,
     unum::usearch::scalar_kind_t scalar_kind_,
-    UsearchHnswParams usearch_hnsw_params_)
+    UsearchHnswParams usearch_hnsw_params_,
+    const PdxIndexParams & pdx_params_)
     : IMergeTreeIndex(std::move(metadata_snapshot_), index_)
     , method(method_)
     , dimensions(dimensions_)
     , metric_kind(metric_kind_)
     , scalar_kind(scalar_kind_)
     , usearch_hnsw_params(usearch_hnsw_params_)
+    , pdx_params(pdx_params_)
 {
 }
 
 MergeTreeIndexGranulePtr MergeTreeIndexVectorSimilarity::createIndexGranule() const
 {
-    return std::make_shared<MergeTreeIndexGranuleVectorSimilarity>(index.name, method, metric_kind, scalar_kind, usearch_hnsw_params);
+    return std::make_shared<MergeTreeIndexGranuleVectorSimilarity>(index.name, method, metric_kind, scalar_kind, usearch_hnsw_params, pdx_params);
 }
 
 MergeTreeIndexAggregatorPtr MergeTreeIndexVectorSimilarity::createIndexAggregator() const
 {
-    return std::make_shared<MergeTreeIndexAggregatorVectorSimilarity>(index.name, index.sample_block, method, dimensions, metric_kind, scalar_kind, usearch_hnsw_params);
+    return std::make_shared<MergeTreeIndexAggregatorVectorSimilarity>(index.name, index.sample_block, method, dimensions, metric_kind, scalar_kind, usearch_hnsw_params, pdx_params);
 }
 
 MergeTreeIndexConditionPtr MergeTreeIndexVectorSimilarity::createIndexCondition(const ActionsDAG::Node * /*predicate*/, ContextPtr /*context*/) const
@@ -1021,7 +972,7 @@ MergeTreeIndexConditionPtr MergeTreeIndexVectorSimilarity::createIndexCondition(
 MergeTreeIndexConditionPtr MergeTreeIndexVectorSimilarity::createIndexCondition(const ActionsDAG::Node * /*predicate*/, ContextPtr context, const std::optional<VectorSearchParameters> & parameters) const
 {
     const String & index_column = index.column_names[0];
-    return std::make_shared<MergeTreeIndexConditionVectorSimilarity>(parameters, index_column, method, metric_kind, context);
+    return std::make_shared<MergeTreeIndexConditionVectorSimilarity>(parameters, index_column, method, metric_kind, pdx_params, context);
 }
 
 MergeTreeIndexPtr vectorSimilarityIndexCreator(StorageMetadataPtr metadata_snapshot, const IndexDescription & index, const MergeTreeSettings & /*settings*/)
@@ -1029,7 +980,7 @@ MergeTreeIndexPtr vectorSimilarityIndexCreator(StorageMetadataPtr metadata_snaps
     FieldVector args = getFieldsFromIndexArgumentsAST(index.arguments);
     auto method = methodFromString(args[0].safeGet<String>());
 #if !USE_PDX
-    if (method == VectorSimilarityMethod::PDX)
+    if (isPdxMethod(method))
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "PDX support is not compiled");
 #endif
     UInt64 dimensions = args[2].safeGet<UInt64>();
@@ -1038,8 +989,10 @@ MergeTreeIndexPtr vectorSimilarityIndexCreator(StorageMetadataPtr metadata_snaps
     unum::usearch::metric_kind_t metric_kind = distanceFunctionToMetricKind.at(args[1].safeGet<String>());
     unum::usearch::scalar_kind_t scalar_kind = unum::usearch::scalar_kind_t::bf16_k;
     UsearchHnswParams usearch_hnsw_params;
+    PdxIndexParams pdx_params;
 
     /// Optional parameters:
+    const bool has_four_args = (args.size() == 4);
     const bool has_six_args = (args.size() == 6);
     if (has_six_args && method == VectorSimilarityMethod::HNSW)
     {
@@ -1053,27 +1006,43 @@ MergeTreeIndexPtr vectorSimilarityIndexCreator(StorageMetadataPtr metadata_snaps
     }
     else if (has_six_args)
     {
-        throw Exception(ErrorCodes::INCORRECT_QUERY, "vector_similarity method '{}' accepts exactly three arguments", methodToString(method));
+        throw Exception(ErrorCodes::INCORRECT_QUERY, "vector_similarity method '{}' does not accept six arguments", methodToString(method));
     }
 
-    return std::make_shared<MergeTreeIndexVectorSimilarity>(std::move(metadata_snapshot), index, method, dimensions, metric_kind, scalar_kind, usearch_hnsw_params);
+    if (isPdxMethod(method))
+    {
+        /// The validator checked the metric and the range of the dimensions
+        pdx_params.dimensions = static_cast<UInt32>(dimensions);
+        pdx_params.metric_kind = getPdxMetricKind(metric_kind);
+        if (has_four_args)
+            pdx_params.n_probe_default = static_cast<UInt32>(std::min<UInt64>(args[3].safeGet<UInt64>(), std::numeric_limits<UInt32>::max()));
+    }
+    else if (has_four_args)
+    {
+        throw Exception(ErrorCodes::INCORRECT_QUERY, "vector_similarity method '{}' does not accept four arguments", methodToString(method));
+    }
+
+    return std::make_shared<MergeTreeIndexVectorSimilarity>(std::move(metadata_snapshot), index, method, dimensions, metric_kind, scalar_kind, usearch_hnsw_params, pdx_params);
 }
 
 void vectorSimilarityIndexValidator(const IndexDescription & index, bool /* attach */, const MergeTreeSettings & /*settings*/)
 {
     FieldVector args = getFieldsFromIndexArgumentsAST(index.arguments);
     const bool has_three_args = (args.size() == 3);
+    const bool has_four_args = (args.size() == 4);
     const bool has_six_args = (args.size() == 6);
 
     /// Check number and type of arguments
-    if (!has_three_args && !has_six_args)
-        throw Exception(ErrorCodes::INCORRECT_QUERY, "Vector similarity index must have three or six arguments");
+    if (!has_three_args && !has_four_args && !has_six_args)
+        throw Exception(ErrorCodes::INCORRECT_QUERY, "Vector similarity index must have three arguments, four arguments (method 'pdx') or six arguments (method 'hnsw')");
     if (args[0].getType() != Field::Types::String)
         throw Exception(ErrorCodes::INCORRECT_QUERY, "First argument of vector similarity index (method) must be of type String");
     if (args[1].getType() != Field::Types::String)
         throw Exception(ErrorCodes::INCORRECT_QUERY, "Second argument of vector similarity index (metric) must be of type String");
     if (args[2].getType() != Field::Types::UInt64)
         throw Exception(ErrorCodes::INCORRECT_QUERY, "Third argument of vector similarity index (dimensions) must be of type UInt64");
+    if (has_four_args && args[3].getType() != Field::Types::UInt64)
+        throw Exception(ErrorCodes::INCORRECT_QUERY, "Fourth argument of vector similarity index (n_probe) must be of type UInt64");
     if (has_six_args)
     {
         if (args[3].getType() != Field::Types::String)
@@ -1088,7 +1057,7 @@ void vectorSimilarityIndexValidator(const IndexDescription & index, bool /* atta
     const String method_name = args[0].safeGet<String>();
 
 #if !USE_PDX
-    if (method_name == "pdx")
+    if (method_name == "pdx" || method_name == "pdx_bond")
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "PDX support is not compiled");
 #endif
 
@@ -1102,10 +1071,24 @@ void vectorSimilarityIndexValidator(const IndexDescription & index, bool /* atta
 
     const auto method = methodFromString(method_name);
 
-    if (method == VectorSimilarityMethod::PDX)
+    if (isPdxMethod(method))
     {
-        if (has_six_args)
-            throw Exception(ErrorCodes::INCORRECT_QUERY, "vector_similarity method 'pdx' accepts exactly three arguments");
+        if (method == VectorSimilarityMethod::PDX && has_six_args)
+            throw Exception(ErrorCodes::INCORRECT_QUERY, "vector_similarity method 'pdx' accepts three or four arguments");
+        if (method == VectorSimilarityMethod::PDX_BOND && !has_three_args)
+            throw Exception(ErrorCodes::INCORRECT_QUERY, "vector_similarity method 'pdx_bond' accepts exactly three arguments");
+        if (has_four_args && args[3].safeGet<UInt64>() == 0)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Fourth argument (n_probe) of vector similarity index must be > 0");
+
+        const auto metric_kind = distanceFunctionToMetricKind.at(args[1].safeGet<String>());
+        if (metric_kind != unum::usearch::metric_kind_t::l2sq_k && metric_kind != unum::usearch::metric_kind_t::cos_k)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "vector_similarity method '{}' supports only the distance functions L2Distance and cosineDistance", method_name);
+        if (args[2].safeGet<UInt64>() > PDX_MAX_DIMENSIONS)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Third argument (dimensions) of vector similarity index must not be greater than {} for method '{}'", PDX_MAX_DIMENSIONS, method_name);
+    }
+    else if (has_four_args)
+    {
+        throw Exception(ErrorCodes::INCORRECT_QUERY, "vector_similarity method 'hnsw' accepts three or six arguments");
     }
     else if (has_six_args)
     {

@@ -1,11 +1,26 @@
+build_options
+1
+pdx
 smoke
 0
 1
-L2 exactness
+L2 recall
 1
 L2 index used
 1
-cosine exactness
+cosine recall
+1
+cosine index used
+1
+pdx_bond
+smoke
+0
+1
+L2 recall
+1
+L2 index used
+1
+cosine recall
 1
 cosine index used
 1

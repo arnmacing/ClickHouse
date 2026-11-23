@@ -2,25 +2,143 @@
 
 #include "config.h"
 
-#if USE_PDX
-
 #include <base/types.h>
+#include <Storages/MergeTree/VectorSearchUtils.h>
 
 #include <cstddef>
+#include <memory>
 #include <vector>
+
+/// Type-erased interface of the PDX granule indexes of the vector similarity index (`MergeTreeIndexVectorSimilarity`).
+///
+/// Two implementations exist behind `IPdxGranuleIndex`:
+/// - method `pdx` (cwida/PDX, `PdxIndexWrapper.cpp`): an IVF index (k-means clusters, PDXearch with ADSampling pruning)
+///   or a flat index for small granules;
+/// - method `pdx_bond` (`PdxBondIndex.cpp`): the in-house core `PDXBond::PDXIndexF32`, a flat PDX layout with the
+///   PDX-BOND dimension ordering.
+///
+/// This header deliberately includes no cwida header, so that `MergeTreeIndexVectorSimilarity.cpp` stays a light
+/// translation unit. The type definitions are available without `USE_PDX`; only the factories need the library.
 
 namespace DB
 {
 
-/// Builds a cwida/PDX flat index (`PDX::FlatIndex` over an externally owned `PDX::ADSamplingPruner`) from
-/// `num_vectors` row-major vectors of `dimensions` floats and returns the row ids of the `k` nearest neighbours
-/// of `query` by squared L2 distance, nearest first.
-///
-/// First stage of the integration: the purpose of this function is to have one `dbms` translation unit that
-/// instantiates the library under ClickHouse's compiler flags. The granule-level interface (`IPdxGranuleIndex`)
-/// replaces it in the next step.
-std::vector<size_t> pdxFlatIndexNearestNeighbours(UInt32 dimensions, const float * vectors, size_t num_vectors, const float * query, size_t k);
+class ReadBuffer;
+class WriteBuffer;
 
-}
+/// Persisted in the index granules (format version 3), so the values are stable.
+enum class VectorSimilarityMethod : UInt8
+{
+    HNSW = 0,
+    PDX = 1,
+    PDX_BOND = 2,
+};
+
+/// The metrics the PDX methods support. Persisted in the granules.
+enum class PdxMetricKind : UInt8
+{
+    L2SQ = 0,
+    COSINE = 1,
+};
+
+/// How the ADSampling rotation matrix of the `pdx` method is generated. Persisted in the granules.
+enum class PdxRotationKind : UInt8
+{
+    DenseSeeded = 0, /// dense d x d orthogonal matrix from a seeded Gaussian stream (QR). 1 is reserved for FhtKac.
+};
+
+/// Which distance kernels the `pdx` method uses (task C9). Only `Auto` exists for now.
+enum class PdxKernelVariant : UInt8
+{
+    Auto = 0,
+    Scalar = 1,
+};
+
+/// Both PDX cores reject larger vectors.
+inline constexpr UInt64 PDX_MAX_DIMENSIONS = 16384;
+
+/// Parameters of a PDX granule index. They come from the index definition and are the same for every granule.
+struct PdxIndexParams
+{
+    UInt32 dimensions = 0;
+    PdxMetricKind metric_kind = PdxMetricKind::L2SQ;
+    /// Clusters probed per granule by default (method `pdx`). 0: automatic, 5% of the clusters, at least one.
+    UInt32 n_probe_default = 0;
+    UInt32 rotation_seed = 42;
+    PdxRotationKind rotation_kind = PdxRotationKind::DenseSeeded;
+};
+
+struct PdxSearchStats
+{
+    UInt64 clusters_total = 0;
+    UInt64 clusters_probed = 0;
+    UInt64 vectors_in_probed_clusters = 0;
+    /// Only the `pdx_bond` core reports these two.
+    UInt64 scanned_values = 0;
+    UInt64 pruned_vectors = 0;
+};
+
+/// The reference vector of a query in the form the search of a method consumes, prepared once per query by
+/// `preparePdxQuery` (for `pdx`: normalized for the cosine metric and rotated with the ADSampling matrix).
+struct PdxPreparedQuery
+{
+    VectorSimilarityMethod method = VectorSimilarityMethod::PDX;
+    PdxMetricKind metric_kind = PdxMetricKind::L2SQ;
+    std::vector<float> data;
+};
+
+/// Bound on the k-th distance shared between the granules of one query (task C7).
+struct VectorSearchPruningState;
+
+struct PdxSearchRequest
+{
+    const PdxPreparedQuery & query;
+    size_t k = 0;
+    /// Clusters to probe (method `pdx`). 0: `PdxIndexParams::n_probe_default`. Values above the number of clusters of
+    /// the granule probe all of them.
+    UInt32 n_probe = 0;
+    /// Row ids (positions in the granule) the result is restricted to. nullptr: no restriction.
+    const std::vector<size_t> * passing_row_ids = nullptr;
+    VectorSearchPruningState * shared_bound = nullptr;
+};
+
+/// One granule of the index. Row ids are positions of the vectors in the granule. The distances of `search` are in the
+/// units of the distance function of the index: squared L2 for `L2Distance` (the query plan takes the square root,
+/// like for HNSW) and the cosine distance for `cosineDistance`.
+class IPdxGranuleIndex
+{
+public:
+    virtual ~IPdxGranuleIndex() = default;
+
+    [[nodiscard]] virtual VectorSimilarityMethod method() const = 0;
+    [[nodiscard]] virtual UInt32 dimensions() const = 0;
+    [[nodiscard]] virtual size_t numVectors() const = 0;
+    [[nodiscard]] virtual size_t memoryUsageBytes() const = 0;
+
+    /// Writes the method-specific payload of the granule (see `MergeTreeIndexGranuleVectorSimilarity::serializeBinary`
+    /// for the common header). Not const: cwida/PDX compacts its clusters while saving.
+    virtual void serialize(WriteBuffer & out) = 0;
+
+    [[nodiscard]] virtual NearestNeighbours search(const PdxSearchRequest & request, PdxSearchStats & stats) const = 0;
+};
+
+using PdxGranuleIndexPtr = std::shared_ptr<IPdxGranuleIndex>;
+
+#if USE_PDX
+
+/// Builds the index of a granule from `rows` row-major vectors of `params.dimensions` floats. The vectors are consumed.
+PdxGranuleIndexPtr buildPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows);
+
+/// Reads the payload written by `IPdxGranuleIndex::serialize` and leaves `in` right after it.
+PdxGranuleIndexPtr loadPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, ReadBuffer & in);
+
+PdxPreparedQuery preparePdxQuery(VectorSimilarityMethod method, const PdxIndexParams & params, const std::vector<float> & raw);
+
+/// The `pdx_bond` implementations of the factories above, in `PdxBondIndex.cpp`. The generic factories dispatch to them.
+PdxGranuleIndexPtr buildPdxBondGranuleIndex(const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows);
+PdxGranuleIndexPtr loadPdxBondGranuleIndex(const PdxIndexParams & params, ReadBuffer & in);
+PdxPreparedQuery preparePdxBondQuery(const PdxIndexParams & params, const std::vector<float> & raw);
 
 #endif
+
+}
