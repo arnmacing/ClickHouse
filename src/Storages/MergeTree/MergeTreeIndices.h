@@ -198,6 +198,13 @@ public:
     /// of the query (`VectorSearchPruningState`) and the query allows it (no post-filtering), otherwise 0.
     [[nodiscard]] virtual size_t getVectorSearchSharedBoundLimit() const { return 0; }
 
+    /// Special method for vector similarity indexes:
+    /// Whether `calculateApproximateNearestNeighbors` can restrict the search of a granule to a subset of its rows
+    /// (`VectorSearchGranuleContext::passing_row_ids`). The executor then uses the index also when the primary key kept
+    /// only some marks of a part, searching every granule for the rows of the kept marks. False for methods without
+    /// such a search (HNSW), which skip the index in this case.
+    [[nodiscard]] virtual bool supportsVectorSearchRowPrefilter() const { return false; }
+
     template <typename RPNElement>
     [[nodiscard]] bool rpnEvaluatesAlwaysUnknownOrTrue(
         const std::vector<RPNElement> & rpn, const std::unordered_set<typename RPNElement::Function> & matchingFunctions) const

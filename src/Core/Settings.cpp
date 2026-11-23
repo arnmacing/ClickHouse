@@ -10420,6 +10420,14 @@ The bound is used only when it is safe: it is disabled for queries with a WHERE 
 `FINAL`, for tables with patch parts and when a selected part has lightweight deletes. It has no effect on method `hnsw`.
 )", 0, \
         {"26.11", true, true, "New setting for the pruning bound shared between the granules of a PDX vector similarity index."}) \
+    DECLARE(Bool, vector_search_pdx_prefilter_by_primary_key, true, R"(
+Use a vector similarity index with method `pdx` or `pdx_bond` also when the primary key kept only some of the marks of a
+part, for example `WHERE id BETWEEN 100 AND 200 ORDER BY L2Distance(vec, ...) LIMIT 10` on a table with `ORDER BY id`.
+Every index granule that intersects the kept marks is then searched restricted to the rows of these marks (a pre-filter
+inside the granule), so the index returns the nearest neighbours among the rows the primary key selected. With the
+setting off, and always for method `hnsw`, such a part is read without the vector index.
+)", 0, \
+        {"26.11", true, true, "New setting for the pre-filter by primary key ranges of the PDX vector similarity indexes."}) \
     DECLARE(Bool, vector_search_with_rescoring, false, R"(
 If ClickHouse performs rescoring for queries that use the vector similarity index.
 Without rescoring, the vector similarity index returns the rows containing the best matches directly.

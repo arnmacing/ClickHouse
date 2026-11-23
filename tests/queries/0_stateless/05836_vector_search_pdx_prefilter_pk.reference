@@ -1,0 +1,23 @@
+exact scan: the planted near rows inside every range are the nearest, the mid rows follow
+1
+pdx: 5 queries, mismatches with the exact scan: 0, with the pre-filter off: 0, default number of probes: 0, rescoring: 0
+pdx_bond: 5 queries, mismatches with the exact scan: 0, with the pre-filter off: 0, default number of probes: 0, rescoring: 0
+EXPLAIN with the pre-filter on: the vector index is shown and narrows the granules kept by the primary key
+pdx	1	1
+pdx_bond	1	1
+profile events per query: filtered granule searches and granule searches with the pre-filter on, then off
+pdx	A	2	6	0	3
+pdx	B	3	4	0	0
+pdx	C	1	1	0	0
+pdx	D	1	1	0	0
+pdx	E	2	6	0	3
+pdx_bond	A	2	6	0	3
+pdx_bond	B	3	4	0	0
+pdx_bond	C	1	1	0	0
+pdx_bond	D	1	1	0	0
+pdx_bond	E	2	6	0	3
+filter not on the primary key (WHERE category = 3): post-filter route, filtered searches and searches
+pdx	0	12
+pdx_bond	0	12
+hnsw with a primary key range: the index is skipped, searches
+0

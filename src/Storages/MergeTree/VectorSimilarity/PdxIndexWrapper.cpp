@@ -218,6 +218,16 @@ public:
         VectorSearchPruningState * shared_bound = request.passing_row_ids ? nullptr : request.shared_bound;
         bool shared_bound_seeded = false;
 
+        /// A pre-filter that keeps no row of the granule: nothing to search.
+        if (request.passing_row_ids && request.passing_row_ids->empty())
+        {
+            stats.flat = kind == PdxIndexKind::Flat;
+            stats.clusters_total = clusters_total;
+            NearestNeighbours empty;
+            empty.distances.emplace();
+            return empty;
+        }
+
         std::vector<PDX::KNNCandidate> candidates;
         size_t clusters_probed = 0;
         UInt64 vectors_in_probed_clusters = 0;

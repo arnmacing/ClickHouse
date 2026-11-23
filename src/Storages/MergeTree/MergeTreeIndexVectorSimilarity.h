@@ -174,6 +174,7 @@ public:
     [[nodiscard]] bool mayBeTrueOnGranule(MergeTreeIndexGranulePtr granule, const UpdatePartialDisjunctionResultFn & update_partial_disjunction_result_fn) const override;
     [[nodiscard]] NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule, const VectorSearchGranuleContext & context = {}) const override;
     [[nodiscard]] size_t getVectorSearchSharedBoundLimit() const override;
+    [[nodiscard]] bool supportsVectorSearchRowPrefilter() const override;
     [[nodiscard]] std::string getDescription() const override { return ""; }
 
 private:
@@ -192,6 +193,8 @@ private:
     const bool is_rescoring;
     /// Setting `vector_search_pdx_n_probe`, 0: from the index definition.
     const UInt32 pdx_n_probe;
+    /// Setting `vector_search_pdx_prefilter_by_primary_key`.
+    const bool pdx_prefilter_by_primary_key;
     /// The reference vector transformed for the PDX methods, prepared once per query in the constructor (the condition
     /// is shared between the granules and stays const). Empty if the index does not apply to the query.
     std::optional<PdxPreparedQuery> pdx_query;

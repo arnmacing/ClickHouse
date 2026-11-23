@@ -65,6 +65,7 @@ namespace Setting
     extern const SettingsFloat vector_search_index_fetch_multiplier;
     extern const SettingsUInt64 max_limit_for_vector_search_queries;
     extern const SettingsUInt64 vector_search_pdx_n_probe;
+    extern const SettingsBool vector_search_pdx_prefilter_by_primary_key;
     extern const SettingsBool vector_search_with_rescoring;
 }
 
@@ -800,6 +801,7 @@ MergeTreeIndexConditionVectorSimilarity::MergeTreeIndexConditionVectorSimilarity
     , max_limit(context->getSettingsRef()[Setting::max_limit_for_vector_search_queries])
     , is_rescoring(context->getSettingsRef()[Setting::vector_search_with_rescoring])
     , pdx_n_probe(static_cast<UInt32>(std::min<UInt64>(context->getSettingsRef()[Setting::vector_search_pdx_n_probe], std::numeric_limits<UInt32>::max())))
+    , pdx_prefilter_by_primary_key(context->getSettingsRef()[Setting::vector_search_pdx_prefilter_by_primary_key])
 {
     static constexpr auto MIN_INDEX_FETCH_MULTIPLIER = 1.0f;
     static constexpr auto MAX_INDEX_FETCH_MULTIPLIER = 1000.0f;
@@ -882,6 +884,14 @@ size_t MergeTreeIndexConditionVectorSimilarity::getVectorSearchSharedBoundLimit(
     if (!parameters || !isPdxMethod(method) || alwaysUnknownOrTrue() || !parameters->return_distances || parameters->additional_filters_present)
         return 0;
     return getIndexLimit();
+}
+
+bool MergeTreeIndexConditionVectorSimilarity::supportsVectorSearchRowPrefilter() const
+{
+    /// Both PDX cores search a given set of rows of the granule (cwida/PDX through its predicate evaluator, `pdx_bond`
+    /// through `filteredSearch`). USearch has no such API, so HNSW keeps skipping the index when the primary key
+    /// narrowed the marks of a part.
+    return parameters && isPdxMethod(method) && !alwaysUnknownOrTrue() && pdx_prefilter_by_primary_key;
 }
 
 NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule_, [[maybe_unused]] const VectorSearchGranuleContext & context) const
