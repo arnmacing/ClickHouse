@@ -66,19 +66,33 @@ Compatibility rules:
 - New parts are written with version `2`.
 - Method mismatch between index metadata and persisted payload fails with a clear error and requires an index rebuild.
 
+## Number of probed clusters (`n_probe`) {#number-of-probed-clusters-n-probe}
+
+A granule of the `pdx` method (cwida/PDX) with at least 2048 vectors is an IVF index: the vectors are partitioned by k-means into about one cluster per 256 vectors (at least 8, at most 4096 clusters per granule). A search ranks the clusters of the granule by the distance of the query to their centroids once (`GetClustersAccessOrder`), and then scans the `n_probe` nearest ones in that order with the PDXearch kernel and ADSampling pruning (`BeginIterativeSearch`, one `Next(1)` per cluster). The number of clusters to probe is resolved per query and granule in `resolveNProbe` (`PdxIndexWrapper.cpp`):
+
+1. the query setting `vector_search_pdx_n_probe`, if it is not `0`;
+2. otherwise the optional fourth argument of the index definition, `vector_similarity('pdx', <distance_function>, <dimensions>, <n_probe>)`, if given (it must be a `UInt64` greater than `0`);
+3. otherwise the automatic value: 5% of the clusters of the granule, rounded up, at least one.
+
+The result is clamped to `[1, clusters of the granule]`: a value of at least the number of clusters probes every cluster, which makes the IVF search exact up to the (almost lossless) ADSampling pruning. Granules with fewer than 2048 vectors hold a flat index with a single cluster and ignore `n_probe`, as does the method `pdx_bond`, whose granules are always flat. The number of probes is applied per search cursor and never written into the shared, cached granule index (`IPDXIndex::SetNProbe` is not used), so concurrent queries with different settings do not interfere.
+
 ## Observability {#observability}
 
-Three `ProfileEvents` expose the effectiveness of the pruning:
+The following `ProfileEvents` describe the searches in PDX indexes (`system.query_log` has them per query):
 
-- `PDXSearchCount`: number of searches in PDX indexes.
-- `PDXSearchScannedValues`: number of (vector, dimension) values visited. A search without pruning visits `rows * dimensions` values; the ratio of this counter to that product is the scanned fraction.
-- `PDXSearchPrunedVectors`: number of vectors discarded by the pruning bound before all their dimensions were visited.
+- `PDXSearchCount`: number of searches in PDX indexes (one per searched granule).
+- `PDXSearchClustersTotal`: number of IVF clusters in the searched `pdx` granules; flat granules are not counted here.
+- `PDXSearchClustersProbed`: number of IVF clusters probed, i.e. `min(n_probe, clusters of the granule)` summed over the searched IVF granules. `PDXSearchClustersProbed / PDXSearchClustersTotal` is the probed fraction of the index.
+- `PDXSearchVectorsInProbedClusters`: number of vectors in the probed IVF clusters, an upper bound of the vectors whose distance was (partially) computed.
+- `PDXSearchFlatGranules`: number of searched granules with a flat (single-cluster) index: `pdx` granules with fewer than 2048 vectors and all `pdx_bond` granules. `n_probe` does not apply to them.
+- `PDXSearchFilteredCount`: number of searches restricted to a set of passing row ids (pre-filtered search).
+- `PDXSearchScannedValues` and `PDXSearchPrunedVectors`: the effectiveness of the pruning, reported only by `pdx_bond`: the number of (vector, dimension) values visited (a search without pruning visits `rows * dimensions` values) and the number of vectors discarded by the pruning bound before all their dimensions were visited. cwida/PDX keeps no per-query counters (its `GetNumVectorsAccessed` is cumulative over the lifetime of the shared granule index), so these two stay `0` for the method `pdx`.
 
 ## PDX integration constraints {#pdx-integration-constraints}
 
 - `pdx` is available only when `USE_PDX=1` (CMake option `ENABLE_PDX`, on by default with `ENABLE_LIBRARIES`).
 - If ClickHouse is built without PDX support, DDL with `vector_similarity('pdx', ...)` fails with `PDX support is not compiled`.
-- `pdx` accepts exactly three index arguments: `('pdx', <distance_function>, <dimensions>)`. There are no quantization or HNSW-specific parameters, and the setting `hnsw_candidate_list_size_for_search` does not affect PDX searches.
+- `pdx` accepts three or four index arguments: `('pdx', <distance_function>, <dimensions>[, <n_probe>])`; `pdx_bond` accepts exactly three. There are no quantization or HNSW-specific parameters, and the setting `hnsw_candidate_list_size_for_search` does not affect PDX searches.
 - Supported distance functions: `L2Distance`, `cosineDistance`.
 
 ## Source layout {#source-layout}
@@ -91,4 +105,4 @@ Three `ProfileEvents` expose the effectiveness of the pruning:
   - `src/configure_config.cmake`
   - `src/Common/config.h.in`
   - `src/CMakeLists.txt`
-- Tests: `tests/queries/0_stateless/02354_vector_search_pdx_smoke.sh` (smoke + exactness against a full scan), `tests/performance/vector_search_pdx.xml`
+- Tests: `tests/queries/0_stateless/02354_vector_search_pdx_smoke.sh` (smoke, both methods), `05830_vector_search_pdx_ivf_accuracy.sh` (planted neighbours in IVF granules), `05831_vector_search_pdx_n_probe_monotonic.sh` (recall and `ProfileEvents` against `n_probe`), `05832_vector_search_pdx_multi_granule_parts.sh` (several parts and granules, merge), `05833_vector_search_pdx_detach_attach.sql` (granules re-read from disk), `05834_vector_search_pdx_bond_vs_pdx.sh` (both methods on the same data, DDL validation), `tests/performance/vector_search_pdx.xml`

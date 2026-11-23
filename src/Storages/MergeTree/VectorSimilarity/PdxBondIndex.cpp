@@ -101,6 +101,8 @@ public:
             result.distances->push_back(candidate.distance);
         }
 
+        /// The core is a flat PDX layout over all vectors of the granule: one cluster, `n_probe` does not apply.
+        stats.flat = true;
         stats.clusters_total = 1;
         stats.clusters_probed = 1;
         stats.vectors_in_probed_clusters = index.getNumVectors();

@@ -46,6 +46,11 @@ namespace ProfileEvents
     extern const Event PDXSearchCount;
     extern const Event PDXSearchScannedValues;
     extern const Event PDXSearchPrunedVectors;
+    extern const Event PDXSearchClustersTotal;
+    extern const Event PDXSearchClustersProbed;
+    extern const Event PDXSearchVectorsInProbedClusters;
+    extern const Event PDXSearchFlatGranules;
+    extern const Event PDXSearchFilteredCount;
 }
 
 namespace DB
@@ -926,6 +931,21 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
             result.distances.reset();
 
         ProfileEvents::increment(ProfileEvents::PDXSearchCount);
+        if (request.passing_row_ids)
+            ProfileEvents::increment(ProfileEvents::PDXSearchFilteredCount);
+        /// Flat granules (a single cluster) are counted apart, so that the cluster counters describe the IVF granules
+        /// only and `PDXSearchClustersProbed / PDXSearchClustersTotal` is the probed fraction of the IVF indexes.
+        if (stats.flat)
+        {
+            ProfileEvents::increment(ProfileEvents::PDXSearchFlatGranules);
+        }
+        else
+        {
+            ProfileEvents::increment(ProfileEvents::PDXSearchClustersTotal, stats.clusters_total);
+            ProfileEvents::increment(ProfileEvents::PDXSearchClustersProbed, stats.clusters_probed);
+            ProfileEvents::increment(ProfileEvents::PDXSearchVectorsInProbedClusters, stats.vectors_in_probed_clusters);
+        }
+        /// Only the `pdx_bond` core reports these two.
         ProfileEvents::increment(ProfileEvents::PDXSearchScannedValues, stats.scanned_values);
         ProfileEvents::increment(ProfileEvents::PDXSearchPrunedVectors, stats.pruned_vectors);
 #else

@@ -135,6 +135,10 @@ PDX::PDXIndexConfig makeCwidaConfig(const PdxIndexParams & params, PdxIndexKind 
     return config;
 }
 
+/// Resolution order of the number of clusters to probe: the query setting `vector_search_pdx_n_probe` (`requested`),
+/// then the fourth argument of the index definition (`n_probe_default`), then the automatic value, ceil(5% of the
+/// clusters). A value of at least `clusters_total` probes every cluster. A flat granule has a single cluster, so every
+/// value resolves to 1 there.
 UInt32 resolveNProbe(UInt32 requested, UInt32 n_probe_default, UInt32 clusters_total)
 {
     UInt64 n_probe = requested;
@@ -211,7 +215,10 @@ public:
         {
             /// `IPDXIndex::SetNProbe` writes into the index, which is shared between concurrent queries through the
             /// vector similarity index cache, so the number of probes is applied per cursor instead. The cluster order
-            /// is computed once per query here and reused by the cursor.
+            /// (all clusters, nearest centroid first) is computed once per granule and query here and handed to the
+            /// cursor, which then probes them in this order without ranking again. Both calls are const on the index:
+            /// all per-query state lives in `order`, `heap` and the cursor; the only member of the shared index the
+            /// search writes is the relaxed atomic access counter of a cluster (`Cluster::n_accessed`).
             const std::vector<uint32_t> order = index->GetClustersAccessOrder(query, /*is_query_transformed=*/true);
             PDX::TopKHeap heap(/*thread_safe=*/false);
             std::unique_ptr<PDX::IIterativeSearch> cursor = index->BeginIterativeSearch(
@@ -239,6 +246,7 @@ public:
             result.distances->push_back(candidate.distance * scale);
         }
 
+        stats.flat = kind == PdxIndexKind::Flat;
         stats.clusters_total = clusters_total;
         stats.clusters_probed = clusters_probed;
         stats.vectors_in_probed_clusters = vectors_in_probed_clusters;

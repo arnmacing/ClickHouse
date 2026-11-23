@@ -1,0 +1,12 @@
+recall@10 does not decrease with n_probe
+1
+recall@10 >= 0.95 with all clusters probed
+1
+ProfileEvents per n_probe: clusters probed = n_probe * granules, clusters total = 16 * granules, searches = granules, flat granules = 0
+1	1	1	1	1
+2	1	1	1	1
+4	1	1	1	1
+8	1	1	1	1
+16	1	1	1	1
+n_probe given in a subquery applies to the search in the subquery
+1

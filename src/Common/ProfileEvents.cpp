@@ -811,6 +811,11 @@ The server successfully detected this situation and will download merged part fr
     M(PDXSearchCount, "Number of search operations performed in PDX vector similarity indexes.", ValueType::Number) \
     M(PDXSearchScannedValues, "Number of (vector, dimension) values visited when searching PDX vector similarity indexes. Without pruning, a search visits rows * dimensions values; smaller relative numbers mean the pruning is effective.", ValueType::Number) \
     M(PDXSearchPrunedVectors, "Number of vectors discarded by partial-distance pruning before all their dimensions were visited when searching PDX vector similarity indexes.", ValueType::Number) \
+    M(PDXSearchClustersTotal, "Total number of IVF clusters in the granules of PDX vector similarity indexes (method 'pdx') that were searched. Flat granules (a single cluster, fewer than 2048 vectors) are counted by PDXSearchFlatGranules instead.", ValueType::Number) \
+    M(PDXSearchClustersProbed, "Number of IVF clusters probed (scanned) when searching PDX vector similarity indexes (method 'pdx'): per searched granule, min(n_probe, clusters of the granule). The ratio to PDXSearchClustersTotal is the probed fraction of the index.", ValueType::Number) \
+    M(PDXSearchVectorsInProbedClusters, "Number of vectors in the IVF clusters probed when searching PDX vector similarity indexes (method 'pdx'). It is an upper bound of the vectors whose distance was (partially) computed, because the pruning skips vectors inside a probed cluster.", ValueType::Number) \
+    M(PDXSearchFlatGranules, "Number of searched granules of PDX vector similarity indexes that hold a flat (single-cluster) index: 'pdx' granules with fewer than 2048 vectors and all 'pdx_bond' granules. The setting vector_search_pdx_n_probe does not apply to them, all their vectors are candidates for the pruned scan.", ValueType::Number) \
+    M(PDXSearchFilteredCount, "Number of searches in PDX vector similarity indexes that were restricted to a set of passing row ids (pre-filtered search).", ValueType::Number) \
     \
     M(RWLockAcquiredReadLocks, "Number of times a read lock was acquired (in a heavy RWLock).", ValueType::Number) \
     M(RWLockAcquiredWriteLocks, "Number of times a write lock was acquired (in a heavy RWLock).", ValueType::Number) \

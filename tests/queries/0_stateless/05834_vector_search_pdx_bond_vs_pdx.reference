@@ -1,0 +1,32 @@
+L2Distance
+exact scan finds the planted neighbours
+1
+pdx finds the planted neighbours
+1
+pdx_bond finds the planted neighbours
+1
+distances from the indexes agree with the exact distances (pdx, pdx_bond)
+1	1
+searches: pdx 5 IVF granules of 16 clusters, pdx_bond 5 flat granules
+pdx	5	80	0
+pdx_bond	5	0	5
+cosineDistance
+exact scan finds the planted neighbours
+1
+pdx finds the planted neighbours
+1
+pdx_bond finds the planted neighbours
+1
+distances from the indexes agree with the exact distances (pdx, pdx_bond)
+1	1
+searches: pdx 5 IVF granules of 16 clusters, pdx_bond 5 flat granules
+pdx	5	80	0
+pdx_bond	5	0	5
+DDL validation
+pdx with four arguments (n_probe)
+pdx with the six arguments of hnsw
+pdx_bond with four arguments
+dotProduct
+n_probe must be UInt64
+n_probe must be > 0
+dimensions above the limit

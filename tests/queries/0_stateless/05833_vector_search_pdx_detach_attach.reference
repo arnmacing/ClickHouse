@@ -1,0 +1,37 @@
+pdx, IVF granule
+0
+1
+2
+0
+1
+2
+pdx, flat granule
+0
+1
+2
+0
+1
+2
+pdx_bond, 4096 vectors
+0
+1
+2
+0
+1
+2
+pdx_bond, 1000 vectors
+0
+1
+2
+0
+1
+2
+searches, cache misses, IVF clusters total, flat granules
+pdx_ivf_before	1	1	16	0
+pdx_ivf_after	1	1	16	0
+pdx_flat_before	1	1	0	1
+pdx_flat_after	1	1	0	1
+bond_large_before	1	1	0	1
+bond_large_after	1	1	0	1
+bond_small_before	1	1	0	1
+bond_small_after	1	1	0	1

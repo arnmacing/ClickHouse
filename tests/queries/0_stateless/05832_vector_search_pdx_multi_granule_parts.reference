@@ -1,0 +1,19 @@
+parts before the merge
+4
+exact scan finds the planted neighbours
+1
+index finds the planted neighbours, default number of probes
+1
+index finds the planted neighbours, all clusters probed
+1
+parts after the merge
+1
+exact scan finds the planted neighbours
+1
+index finds the planted neighbours, default number of probes
+1
+index finds the planted neighbours, all clusters probed
+1
+searched granules before and after the merge (4 parts x 2 granules, then 1 part x 5 granules), no flat granules
+8	0
+5	0

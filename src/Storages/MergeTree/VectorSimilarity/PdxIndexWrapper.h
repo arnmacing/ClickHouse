@@ -68,12 +68,17 @@ struct PdxIndexParams
     PdxRotationKind rotation_kind = PdxRotationKind::DenseSeeded;
 };
 
+/// Statistics of one `IPdxGranuleIndex::search`, the source of the `PDXSearch*` profile events.
 struct PdxSearchStats
 {
+    /// The granule holds a single cluster (`pdx` granules with fewer than 2048 vectors, every `pdx_bond` granule):
+    /// `n_probe` does not apply and the three cluster counters below are 1, 1 and the number of vectors.
+    bool flat = false;
     UInt64 clusters_total = 0;
     UInt64 clusters_probed = 0;
     UInt64 vectors_in_probed_clusters = 0;
-    /// Only the `pdx_bond` core reports these two.
+    /// Only the `pdx_bond` core reports these two. cwida/PDX has no per-query counters: its `GetNumVectorsAccessed` is
+    /// cumulative over the lifetime of the (cached, shared) granule index, so it must not be used.
     UInt64 scanned_values = 0;
     UInt64 pruned_vectors = 0;
 };
@@ -94,8 +99,10 @@ struct PdxSearchRequest
 {
     const PdxPreparedQuery & query;
     size_t k = 0;
-    /// Clusters to probe (method `pdx`). 0: `PdxIndexParams::n_probe_default`. Values above the number of clusters of
-    /// the granule probe all of them.
+    /// Clusters to probe per granule (method `pdx`), the setting `vector_search_pdx_n_probe`. The resolution order is
+    /// request (this field) -> index definition (`PdxIndexParams::n_probe_default`) -> automatic (5% of the clusters of
+    /// the granule, at least one); 0 means "not given" at each level. Values of at least the number of clusters probe
+    /// all of them (an exact IVF search up to the pruning). Flat granules have one cluster and ignore the value.
     UInt32 n_probe = 0;
     /// Row ids (positions in the granule) the result is restricted to. nullptr: no restriction.
     const std::vector<size_t> * passing_row_ids = nullptr;
