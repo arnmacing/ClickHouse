@@ -274,7 +274,10 @@ endif ()
 
 option(ENABLE_PDX "Enable PDX" ${ENABLE_LIBRARIES})
 if (ENABLE_PDX)
-    add_contrib (pdx-cmake pdx)
+    add_contrib (eigen-cmake eigen)
+    add_contrib (numkong-cmake numkong)
+    add_contrib (superkmeans-cmake superkmeans) # requires: eigen, numkong
+    add_contrib (pdx-cmake pdx) # requires: superkmeans
 else ()
     message(STATUS "Not using PDX")
 endif ()
