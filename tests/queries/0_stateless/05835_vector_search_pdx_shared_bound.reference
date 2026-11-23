@@ -1,0 +1,15 @@
+L2Distance: exact scan returns the 20 planted rows, distinct distances among them
+1	4
+cosineDistance: exact scan returns the 20 planted rows, distinct distances among them
+1	4
+pdx L2Distance: 16 configurations, mismatches with the exact scan: 0, with the bound off: 0
+pdx cosineDistance: 16 configurations, mismatches with the exact scan: 0, with the bound off: 0
+pdx_bond L2Distance: 16 configurations, mismatches with the exact scan: 0, with the bound off: 0
+pdx_bond cosineDistance: 16 configurations, mismatches with the exact scan: 0, with the bound off: 0
+profile events: 16 queries with the bound, all seeded and tightened, none seeded without it, candidates with <= without per configuration
+pdx L2Distance	16	1	1	1	1
+pdx cosineDistance	16	1	1	1	1
+pdx_bond L2Distance	16	1	1	1	1
+pdx_bond cosineDistance	16	1	1	1	1
+post-filter (WHERE) disables the bound: seeded granules, index searched
+0	1

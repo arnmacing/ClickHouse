@@ -7,6 +7,7 @@
 #include <IO/ReadBuffer.h>
 #include <IO/WriteBuffer.h>
 
+#include <cmath>
 #include <utility>
 
 namespace DB
@@ -86,10 +87,17 @@ public:
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The query was prepared for another vector similarity index (method {}, {} dimensions)",
                 static_cast<UInt64>(request.query.method), request.query.data.size());
 
+        /// A pre-filtered search must neither consume nor publish the bound, see `PdxSearchRequest::shared_bound`.
+        VectorSearchPruningState * shared_bound = request.passing_row_ids ? nullptr : request.shared_bound;
+        /// The core searches the cosine metric as squared L2 on the unit sphere (cosineDistance = L2^2 / 2), so the
+        /// bound in cosine distances is doubled for it.
+        const float bound_scale = params.metric_kind == PdxMetricKind::COSINE ? 2.0f : 1.0f;
+        const bool shared_bound_seeded = shared_bound && std::isfinite(shared_bound->load());
+
         PDXBond::SearchStats core_stats;
         std::vector<PDXBond::KNNCandidate> candidates = request.passing_row_ids
             ? index.filteredSearch(request.query.data.data(), request.k, *request.passing_row_ids, &core_stats)
-            : index.search(request.query.data.data(), request.k, &core_stats);
+            : index.search(request.query.data.data(), request.k, &core_stats, shared_bound ? &shared_bound->bound : nullptr, bound_scale);
 
         NearestNeighbours result;
         result.rows.reserve(candidates.size());
@@ -108,6 +116,13 @@ public:
         stats.vectors_in_probed_clusters = index.getNumVectors();
         stats.scanned_values = core_stats.scanned_values;
         stats.pruned_vectors = core_stats.pruned_vectors;
+        if (shared_bound)
+        {
+            stats.shared_bound_seeded = shared_bound_seeded;
+            if (shared_bound_seeded)
+                shared_bound->seeded_granules.fetch_add(1, std::memory_order_relaxed);
+            stats.shared_bound_tightened = shared_bound->merge(*result.distances);
+        }
         return result;
     }
 

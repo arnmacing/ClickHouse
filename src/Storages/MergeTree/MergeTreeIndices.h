@@ -185,10 +185,18 @@ public:
     /// Returns the N nearest neighbors of a reference vector in the index granule.
     /// The nearest neighbors are returned as row positions.
     /// If VectorSearchParameters::return_distances = true, then the distances are returned as well.
-    [[nodiscard]] virtual NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr /*granule*/) const
+    /// `context` carries the per-query inputs of the search that are not part of the condition (the pruning bound
+    /// shared by the granules of the query, a pre-filter); methods that cannot use them ignore it.
+    [[nodiscard]] virtual NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr /*granule*/, const VectorSearchGranuleContext & /*context*/ = {}) const
     {
         throw Exception(ErrorCodes::LOGICAL_ERROR, "calculateApproximateNearestNeighbors is not implemented for non-vector-similarity indexes");
     }
+
+    /// Special method for vector similarity indexes:
+    /// The number of neighbours `calculateApproximateNearestNeighbors` asks every granule for (the `LIMIT` of the query
+    /// after `vector_search_index_fetch_multiplier`) if the index method can share a pruning bound between the granules
+    /// of the query (`VectorSearchPruningState`) and the query allows it (no post-filtering), otherwise 0.
+    [[nodiscard]] virtual size_t getVectorSearchSharedBoundLimit() const { return 0; }
 
     template <typename RPNElement>
     [[nodiscard]] bool rpnEvaluatesAlwaysUnknownOrTrue(

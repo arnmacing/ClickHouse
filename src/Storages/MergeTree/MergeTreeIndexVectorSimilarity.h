@@ -172,10 +172,15 @@ public:
 
     [[nodiscard]] bool alwaysUnknownOrTrue() const override;
     [[nodiscard]] bool mayBeTrueOnGranule(MergeTreeIndexGranulePtr granule, const UpdatePartialDisjunctionResultFn & update_partial_disjunction_result_fn) const override;
-    [[nodiscard]] NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule) const override;
+    [[nodiscard]] NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule, const VectorSearchGranuleContext & context = {}) const override;
+    [[nodiscard]] size_t getVectorSearchSharedBoundLimit() const override;
     [[nodiscard]] std::string getDescription() const override { return ""; }
 
 private:
+    /// The number of neighbours asked from every granule: the LIMIT of the query, multiplied by
+    /// `vector_search_index_fetch_multiplier` (and capped) when the candidates are filtered or re-ranked afterwards.
+    [[nodiscard]] size_t getIndexLimit() const;
+
     std::optional<VectorSearchParameters> parameters;
     const String index_column;
     const VectorSimilarityMethod method;

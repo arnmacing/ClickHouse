@@ -31,6 +31,7 @@
 /// ClickHouse exception.
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -166,7 +167,19 @@ public:
         }
     }
 
-    std::vector<KNNCandidate> search(const float * query, size_t knn, SearchStats * stats = nullptr) const
+    /// `external_bound` (optional) is a bound on the knn-th best distance known from outside
+    /// this granule, in the units of the returned distances scaled by `external_bound_scale`
+    /// (2 for the cosine metric, which is searched as squared L2 on the unit sphere). It is
+    /// re-read at every dimension step, so a bound lowered concurrently by another search is
+    /// picked up mid-granule. Candidates are kept only while their distance is not above
+    /// min(local k-th best, external bound); with a tight external bound a granule may
+    /// return fewer than knn rows.
+    std::vector<KNNCandidate> search(
+        const float * query,
+        size_t knn,
+        SearchStats * stats = nullptr,
+        const std::atomic<float> * external_bound = nullptr,
+        float external_bound_scale = 1.0f) const
     {
         assert(query != nullptr);
 
@@ -174,6 +187,8 @@ public:
             return {};
 
         SearchContext context = prepareSearch(query);
+        context.external_bound = external_bound;
+        context.external_bound_scale = external_bound_scale;
 
         /// Visit blocks in ascending order of the distance from the query to the block
         /// centroid, so that the k-th best bound tightens as early as possible and the
@@ -327,6 +342,9 @@ private:
         std::vector<uint32_t> dim_order;
         /// Top-k candidates as a binary max-heap over (distance, index).
         std::vector<KNNCandidate> heap;
+        /// See `search`. nullptr: the local k-th best distance is the only bound.
+        const std::atomic<float> * external_bound = nullptr;
+        float external_bound_scale = 1.0f;
         SearchStats stats;
     };
 
@@ -424,12 +442,17 @@ private:
 
     /// The pruning bound: the distance of the current k-th best candidate, or infinity
     /// while fewer than k candidates have been collected (the START phase: the first
-    /// block is effectively a linear scan because nothing can be pruned yet).
+    /// block is effectively a linear scan because nothing can be pruned yet), lowered to
+    /// the external bound when one is given. The external bound is read relaxed: a stale
+    /// (larger) value only prunes less, it never discards a true neighbour.
     static float currentThreshold(const SearchContext & context, size_t knn)
     {
-        if (context.heap.size() < knn)
-            return std::numeric_limits<float>::infinity();
-        return context.heap.front().distance;
+        float threshold = std::numeric_limits<float>::infinity();
+        if (context.heap.size() >= knn)
+            threshold = context.heap.front().distance;
+        if (context.external_bound)
+            threshold = std::min(threshold, context.external_bound->load(std::memory_order_relaxed) * context.external_bound_scale);
+        return threshold;
     }
 
     static bool heapOrder(const KNNCandidate & lhs, const KNNCandidate & rhs)
@@ -586,7 +609,10 @@ private:
         }
 
         /// Report survivors that were scanned to the end; their partial sums are now
-        /// complete distances.
+        /// complete distances. The threshold is infinite while the heap is not full and
+        /// no external bound is given, so every survivor is accepted then; with an
+        /// external bound a vector above it is never accepted, even into a non-full heap,
+        /// because it cannot belong to the global top-k.
         size_t survivors = 0;
         if (processed_dims >= dims)
         {
@@ -596,7 +622,7 @@ private:
                 for (size_t position = 0; position < positions_count; ++position)
                 {
                     const uint32_t lane = positions[position];
-                    if (accumulators[lane] <= threshold || context.heap.size() < knn)
+                    if (accumulators[lane] <= threshold)
                         tryAddCandidate(context, knn, row_base + lane, accumulators[lane]);
                 }
                 survivors = positions_count;
@@ -605,7 +631,7 @@ private:
             {
                 for (size_t lane = 0; lane < block_count; ++lane)
                 {
-                    if (accumulators[lane] <= threshold || context.heap.size() < knn)
+                    if (accumulators[lane] <= threshold)
                         tryAddCandidate(context, knn, row_base + static_cast<uint32_t>(lane), accumulators[lane]);
                 }
                 survivors = block_count;

@@ -10410,6 +10410,16 @@ clusters of a granule probe all of them. Granules with fewer than 2048 vectors c
 ignored by the methods `hnsw` and `pdx_bond`.
 )", 0, \
         {"26.11", 0, 0, "New setting for the number of clusters the `pdx` vector similarity index probes per granule."}) \
+    DECLARE(Bool, vector_search_pdx_shared_pruning_bound, true, R"(
+Share the k-th best distance found so far between all granules and parts of a query that uses a vector similarity index
+with method `pdx` or `pdx_bond`, where k is the `LIMIT` of the query (multiplied by `vector_search_index_fetch_multiplier`
+when it applies). Every granule then prunes the vectors above the shared bound instead of only above its own k-th best
+distance, which skips most of the work in all granules but the first ones. The result is identical: the shared bound is
+never below the k-th nearest distance of the whole query, so every row of the final result survives in its granule.
+The bound is used only when it is safe: it is disabled for queries with a WHERE or PREWHERE clause (post-filtering), for
+`FINAL`, for tables with patch parts and when a selected part has lightweight deletes. It has no effect on method `hnsw`.
+)", 0, \
+        {"26.11", true, true, "New setting for the pruning bound shared between the granules of a PDX vector similarity index."}) \
     DECLARE(Bool, vector_search_with_rescoring, false, R"(
 If ClickHouse performs rescoring for queries that use the vector similarity index.
 Without rescoring, the vector similarity index returns the rows containing the best matches directly.

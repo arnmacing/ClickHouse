@@ -146,6 +146,7 @@ public:
         MarkCache * mark_cache,
         UncompressedCache * uncompressed_cache,
         VectorSimilarityIndexCache * vector_similarity_index_cache,
+        VectorSearchPruningState * vector_search_pruning_state,
         bool use_skip_indexes_for_disjunctions,
         PartialDisjunctionResult & partial_disjunction_result,
         LoggerPtr log);
@@ -386,6 +387,9 @@ public:
         MarkCache * mark_cache = nullptr;
         UncompressedCache * uncompressed_cache = nullptr;
         VectorSimilarityIndexCache * vector_similarity_index_cache = nullptr;
+        /// The pruning bound shared by the granules of a PDX vector similarity index, one per analysis; nullptr when
+        /// it is disabled (see `filterPartsByPrimaryKeyAndSkipIndexes`).
+        VectorSearchPruningState * vector_search_pruning_state = nullptr;
     };
 
     /// References into the caller's per-part state.

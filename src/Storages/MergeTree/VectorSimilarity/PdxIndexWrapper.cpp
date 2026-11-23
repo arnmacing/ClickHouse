@@ -208,6 +208,16 @@ public:
         const auto k = static_cast<uint32_t>(std::min<size_t>(request.k, std::numeric_limits<uint32_t>::max()));
         const float * query = request.query.data.data();
 
+        /// The library searches the cosine metric as squared L2 on the unit sphere: ||q - v||^2 = 2 - 2 (q . v), hence
+        /// cosineDistance = 1 - (q . v) = L2^2 / 2. The results are scaled by `scale`, the shared bound (in the units of
+        /// the results) by its inverse when it is injected.
+        const float scale = params.metric_kind == PdxMetricKind::COSINE ? 0.5f : 1.0f;
+        const float bound_scale = 1.0f / scale;
+
+        /// A pre-filtered search must neither consume nor publish the bound, see `PdxSearchRequest::shared_bound`.
+        VectorSearchPruningState * shared_bound = request.passing_row_ids ? nullptr : request.shared_bound;
+        bool shared_bound_seeded = false;
+
         std::vector<PDX::KNNCandidate> candidates;
         size_t clusters_probed = 0;
         UInt64 vectors_in_probed_clusters = 0;
@@ -223,18 +233,28 @@ public:
             PDX::TopKHeap heap(/*thread_safe=*/false);
             std::unique_ptr<PDX::IIterativeSearch> cursor = index->BeginIterativeSearch(
                 query, k, heap, request.passing_row_ids, /*is_query_transformed=*/true, &order);
-            /// One cluster per step, so that the shared bound of task C7 can be injected before each of them.
+            /// One cluster per step, so that the shared bound can be injected before each of them. The cursor reads the
+            /// pruning threshold from `heap.kth_distance` (+inf while the heap holds fewer than k, then the library
+            /// scans the cluster in full as the START phase; finite: ADSampling pruning from the first vector on), and
+            /// `PublishKthDistance` overwrites it with the k-th distance of the local heap after every cluster, so the
+            /// shared bound is injected again before every `Next`. Taking the minimum keeps the local bound when it is
+            /// tighter. Flat granules are scanned exactly by the library, without pruning, so nothing is injected there.
             for (; clusters_probed < n_probe && !cursor->Done(); ++clusters_probed)
             {
+                if (shared_bound && kind == PdxIndexKind::IVF)
+                {
+                    const float external_bound = shared_bound->load() * bound_scale;
+                    if (external_bound < heap.kth_distance.load(std::memory_order_relaxed))
+                    {
+                        heap.kth_distance.store(external_bound, std::memory_order_relaxed);
+                        shared_bound_seeded = true;
+                    }
+                }
                 cursor->Next(1);
                 vectors_in_probed_clusters += index->GetClusterSize(order[clusters_probed]);
             }
             candidates = PDX::BuildResultSetFromHeap(k, heap.heap);
         });
-
-        /// The library searches the cosine metric as squared L2 on the unit sphere: ||q - v||^2 = 2 - 2 (q . v), hence
-        /// cosineDistance = 1 - (q . v) = L2^2 / 2.
-        const float scale = params.metric_kind == PdxMetricKind::COSINE ? 0.5f : 1.0f;
 
         NearestNeighbours result;
         result.rows.reserve(candidates.size());
@@ -250,6 +270,13 @@ public:
         stats.clusters_total = clusters_total;
         stats.clusters_probed = clusters_probed;
         stats.vectors_in_probed_clusters = vectors_in_probed_clusters;
+        if (shared_bound)
+        {
+            stats.shared_bound_seeded = shared_bound_seeded;
+            if (shared_bound_seeded)
+                shared_bound->seeded_granules.fetch_add(1, std::memory_order_relaxed);
+            stats.shared_bound_tightened = shared_bound->merge(*result.distances);
+        }
         return result;
     }
 

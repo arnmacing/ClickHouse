@@ -169,6 +169,7 @@ SkipIndexReadResultPtr MergeTreeSkipIndexReader::read(
             mark_cache.get(),
             uncompressed_cache.get(),
             vector_similarity_index_cache.get(),
+            /*vector_search_pruning_state=*/nullptr, /// vector similarity indexes are not applied on data read
             use_for_disjunctions,
             partial_eval_results,
             log);
@@ -290,6 +291,7 @@ SkipIndexReadResultPtr MergeTreeSkipIndexReader::read(
                     mark_cache.get(),
                     uncompressed_cache.get(),
                     vector_similarity_index_cache.get(),
+                    /*vector_search_pruning_state=*/nullptr, /// vector similarity indexes are not applied on data read
                     /*use_skip_indexes_for_disjunctions=*/false,
                     no_disjunctions,
                     log);

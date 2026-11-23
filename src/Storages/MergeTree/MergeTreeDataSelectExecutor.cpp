@@ -116,6 +116,7 @@ namespace Setting
     extern const SettingsUInt64 max_rows_to_read;
     extern const SettingsMaxThreads max_threads;
     extern const SettingsUInt64 max_threads_for_indexes;
+    extern const SettingsBool vector_search_pdx_shared_pruning_bound;
     extern const SettingsNonZeroUInt64 max_parallel_replicas;
     extern const SettingsUInt64 merge_tree_coarse_index_granularity;
     extern const SettingsUInt64 merge_tree_generic_exclusion_search_max_steps;
@@ -1534,6 +1535,7 @@ bool MergeTreeDataSelectExecutor::analyzeSinglePart(
                     params.mark_cache,
                     params.uncompressed_cache,
                     params.vector_similarity_index_cache,
+                    params.vector_search_pruning_state,
                     params.use_skip_indexes_for_disjunctions,
                     partial_eval_results,
                     log);
@@ -1692,6 +1694,40 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
             || (query_info.row_level_filter && dag_reads_row_exists(query_info.row_level_filter->actions));
     }
 
+    /// The pruning bound shared by all granules and parts of a query with a PDX vector similarity index (methods `pdx`
+    /// and `pdx_bond`): the k-th best distance seen so far, see `VectorSearchPruningState`. One state per analysis, so
+    /// that a repeated analysis of the same read step (estimation, then the executed read) starts afresh and reports its
+    /// own statistics. It is created only when every granule result can reach the final ORDER BY ... LIMIT unchanged:
+    /// - the condition allows it (a PDX method, no WHERE or PREWHERE post-filter: `getVectorSearchSharedBoundLimit`);
+    /// - no FINAL: the deduplication after the read may drop rows of the shortlist, and the per-granule shortlists
+    ///   leave more spare candidates than a shared bound does;
+    /// - no patch parts: rows deleted or updated in a patch are still in the index and would publish bounds for rows
+    ///   the read drops;
+    /// - no selected part with lightweight deletes, for the same reason: a deleted row in the index would displace live
+    ///   candidates of other parts from the shared top-k. (With the deleted mask applied such parts are read without
+    ///   the index anyway, see `analyzeSinglePart`; consuming the bound there while not publishing is left for later,
+    ///   the state is simply not created.)
+    /// Declared before the thread pool below, so that it outlives the jobs that read it.
+    VectorSearchPruningStatePtr vector_search_pruning_state;
+    if (settings[Setting::vector_search_pdx_shared_pruning_bound] && use_skip_indexes && !is_final_query
+        && !(mutations_snapshot && mutations_snapshot->hasPatchParts()))
+    {
+        const bool has_lightweight_deletes = std::ranges::any_of(parts_with_ranges, [](const auto & part) { return part.data_part->hasLightweightDelete(); });
+        for (const auto & index_and_condition : skip_indexes.useful_indices)
+        {
+            if (!index_and_condition.index->isVectorSimilarityIndex() || has_lightweight_deletes)
+                continue;
+            /// The factory of a vector similarity index ignores the predicate, so the unsubstituted condition is the one
+            /// every part gets.
+            const auto & condition = index_and_condition.condition_template->generateUnsubstituted();
+            const size_t shared_bound_limit = condition ? condition->getVectorSearchSharedBoundLimit() : 0;
+            if (shared_bound_limit == 0)
+                continue;
+            vector_search_pruning_state = std::make_shared<VectorSearchPruningState>(shared_bound_limit);
+            break;
+        }
+    }
+
     /// Let's find what range to read from each part.
     {
         auto mark_cache = context->getIndexMarkCache();
@@ -1735,6 +1771,7 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
             .mark_cache = mark_cache.get(),
             .uncompressed_cache = uncompressed_cache.get(),
             .vector_similarity_index_cache = vector_similarity_index_cache.get(),
+            .vector_search_pruning_state = vector_search_pruning_state.get(),
         };
         const size_t num_indexes = skip_indexes.useful_indices.size();
 
@@ -3440,6 +3477,7 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
     MarkCache * mark_cache,
     UncompressedCache * uncompressed_cache,
     VectorSimilarityIndexCache * vector_similarity_index_cache,
+    VectorSearchPruningState * vector_search_pruning_state,
     bool use_skip_indexes_for_disjunctions,
     PartialDisjunctionResult & partial_disjunction_result,
     LoggerPtr log)
@@ -3672,7 +3710,8 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
 
                 if (index_helper->isVectorSimilarityIndex())
                 {
-                    auto vector_search_results = condition->calculateApproximateNearestNeighbors(granule);
+                    auto vector_search_results = condition->calculateApproximateNearestNeighbors(
+                        granule, VectorSearchGranuleContext{.shared_bound = vector_search_pruning_state});
 
                     /// We need to sort the result ranges ascendingly
                     auto rows = vector_search_results.rows;

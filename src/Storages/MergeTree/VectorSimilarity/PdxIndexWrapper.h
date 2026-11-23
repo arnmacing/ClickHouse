@@ -81,6 +81,10 @@ struct PdxSearchStats
     /// cumulative over the lifetime of the (cached, shared) granule index, so it must not be used.
     UInt64 scanned_values = 0;
     UInt64 pruned_vectors = 0;
+    /// The shared pruning bound (`PdxSearchRequest::shared_bound`): whether the search started with a finite bound from
+    /// an earlier granule, and whether its own results lowered the bound.
+    bool shared_bound_seeded = false;
+    bool shared_bound_tightened = false;
 };
 
 /// The reference vector of a query in the form the search of a method consumes, prepared once per query by
@@ -91,9 +95,6 @@ struct PdxPreparedQuery
     PdxMetricKind metric_kind = PdxMetricKind::L2SQ;
     std::vector<float> data;
 };
-
-/// Bound on the k-th distance shared between the granules of one query (task C7).
-struct VectorSearchPruningState;
 
 struct PdxSearchRequest
 {
@@ -106,6 +107,10 @@ struct PdxSearchRequest
     UInt32 n_probe = 0;
     /// Row ids (positions in the granule) the result is restricted to. nullptr: no restriction.
     const std::vector<size_t> * passing_row_ids = nullptr;
+    /// The k-th best distance shared by all granules of the query (`VectorSearchUtils.h`), in the units of the
+    /// distances `search` returns; `shared_bound->k` equals `k`. The search prunes against it and merges its results
+    /// into it. nullptr: every granule prunes against its own k-th best distance only. Ignored together with
+    /// `passing_row_ids`: the rows a pre-filter keeps are not the rows the bound describes.
     VectorSearchPruningState * shared_bound = nullptr;
 };
 

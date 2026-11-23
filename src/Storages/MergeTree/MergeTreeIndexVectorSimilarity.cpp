@@ -51,6 +51,9 @@ namespace ProfileEvents
     extern const Event PDXSearchVectorsInProbedClusters;
     extern const Event PDXSearchFlatGranules;
     extern const Event PDXSearchFilteredCount;
+    extern const Event VectorSearchSharedBoundTightenings;
+    extern const Event VectorSearchSharedBoundSeededGranules;
+    extern const Event VectorSearchCandidatesReturned;
 }
 
 namespace DB
@@ -852,7 +855,36 @@ bool MergeTreeIndexConditionVectorSimilarity::alwaysUnknownOrTrue() const
     return false;
 }
 
-NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule_) const
+size_t MergeTreeIndexConditionVectorSimilarity::getIndexLimit() const
+{
+    if (!parameters)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected vector_search_parameters to be set");
+
+    size_t limit = parameters->limit;
+    if (parameters->additional_filters_present || is_rescoring)
+    {
+        /// Additional filters mean post-filtering which means that matches may be removed. To compensate, allow to fetch more rows by a factor.
+        /// Similarly, if rescoring is on, fetch more neighbours from the index and pass them for the final re-ranking by ORDER BY ... LIMIT.
+        /// The product is compared with the cap while it is still a double: a LIMIT close to the maximum of UInt64 multiplied by the
+        /// factor exceeds the range of size_t, and the conversion of such a value is undefined behavior.
+        const double scaled_limit = static_cast<double>(limit) * static_cast<double>(index_fetch_multiplier);
+        limit = (scaled_limit >= static_cast<double>(max_limit)) ? max_limit : static_cast<size_t>(scaled_limit);
+    }
+    return limit;
+}
+
+size_t MergeTreeIndexConditionVectorSimilarity::getVectorSearchSharedBoundLimit() const
+{
+    /// Only the PDX kernels consume a pruning bound (USearch has no such API, and HNSW would not profit from it). A
+    /// post-filter (WHERE or PREWHERE) drops candidates after the search, so the global k-th distance is not a valid
+    /// bound then: the rows of another granule that pass the filter may be above it. The remaining conditions (no
+    /// FINAL, no patch parts, no lightweight deletes, the setting) are checked by the executor, which owns the state.
+    if (!parameters || !isPdxMethod(method) || alwaysUnknownOrTrue() || !parameters->return_distances || parameters->additional_filters_present)
+        return 0;
+    return getIndexLimit();
+}
+
+NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule_, [[maybe_unused]] const VectorSearchGranuleContext & context) const
 {
     if (!parameters)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected vector_search_parameters to be set");
@@ -865,16 +897,7 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
         parameters->reference_vector.data(), parameters->reference_vector.size(),
         granule->scalar_kind, ErrorCodes::INCORRECT_QUERY, "reference vector in the SELECT query");
 
-    size_t limit = parameters->limit;
-    if (parameters->additional_filters_present || is_rescoring)
-    {
-        /// Additional filters mean post-filtering which means that matches may be removed. To compensate, allow to fetch more rows by a factor.
-        /// Similarly, if rescoring is on, fetch more neighbours from the index and pass them for the final re-ranking by ORDER BY ... LIMIT.
-        /// The product is compared with the cap while it is still a double: a LIMIT close to the maximum of UInt64 multiplied by the
-        /// factor exceeds the range of size_t, and the conversion of such a value is undefined behavior.
-        const double scaled_limit = static_cast<double>(limit) * static_cast<double>(index_fetch_multiplier);
-        limit = (scaled_limit >= static_cast<double>(max_limit)) ? max_limit : static_cast<size_t>(scaled_limit);
-    }
+    const size_t limit = getIndexLimit();
 
     NearestNeighbours result;
     if (method == VectorSimilarityMethod::HNSW)
@@ -924,7 +947,15 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
         if (!pdx_query)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The reference vector was not prepared for the PDX search");
 
-        PdxSearchRequest request{.query = *pdx_query, .k = limit, .n_probe = pdx_n_probe};
+        if (context.shared_bound && context.shared_bound->k != limit)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The shared pruning bound was created for {} neighbours but the index is asked for {}", context.shared_bound->k, limit);
+
+        PdxSearchRequest request{
+            .query = *pdx_query,
+            .k = limit,
+            .n_probe = pdx_n_probe,
+            .passing_row_ids = context.passing_row_ids,
+            .shared_bound = context.shared_bound};
         PdxSearchStats stats;
         result = granule->pdx_index->search(request, stats);
         if (!parameters->return_distances)
@@ -933,6 +964,10 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
         ProfileEvents::increment(ProfileEvents::PDXSearchCount);
         if (request.passing_row_ids)
             ProfileEvents::increment(ProfileEvents::PDXSearchFilteredCount);
+        if (stats.shared_bound_seeded)
+            ProfileEvents::increment(ProfileEvents::VectorSearchSharedBoundSeededGranules);
+        if (stats.shared_bound_tightened)
+            ProfileEvents::increment(ProfileEvents::VectorSearchSharedBoundTightenings);
         /// Flat granules (a single cluster) are counted apart, so that the cluster counters describe the IVF granules
         /// only and `PDXSearchClustersProbed / PDXSearchClustersTotal` is the probed fraction of the IVF indexes.
         if (stats.flat)
@@ -953,6 +988,7 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
 #endif
     }
 
+    ProfileEvents::increment(ProfileEvents::VectorSearchCandidatesReturned, result.rows.size());
     return result;
 }
 
