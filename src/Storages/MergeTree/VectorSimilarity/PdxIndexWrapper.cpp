@@ -3,6 +3,7 @@
 #if USE_PDX
 
 #include <Storages/MergeTree/VectorSimilarity/PdxMemory.h>
+#include <Storages/MergeTree/VectorSimilarity/PdxPrunerCache.h>
 #include <Storages/MergeTree/VectorSimilarity/PdxStreams.h>
 #include <Common/Exception.h>
 #include <IO/ReadBuffer.h>
@@ -16,8 +17,9 @@
 #include <pdx/ivf_searcher.hpp>
 #include <pdx/pruners/adsampling.hpp>
 
+#include <fmt/ranges.h>
+
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <istream>
 #include <limits>
@@ -53,13 +55,6 @@ constexpr double PDX_AUTO_N_PROBE_FRACTION = 0.05;
 /// Ends the payload of a granule. Detects a desynchronisation between the bytes `SaveToStream` wrote and the bytes
 /// `LoadPDXIndexFromStream` consumed from the shared compressed stream of the granules.
 constexpr UInt32 PDX_GRANULE_TRAILER_MAGIC = 0x45584450; /// "PDXE"
-
-/// Values of the rotation matrix the granule was built with. Checked at load time against the matrix regenerated from
-/// the seed: a different compiler, library version or floating point contraction produces another matrix, and such a
-/// granule must not be searched with it.
-constexpr size_t PDX_ROTATION_FINGERPRINT_SIZE = 16;
-constexpr float PDX_ROTATION_FINGERPRINT_TOLERANCE = 1e-4f;
-using RotationFingerprint = std::array<float, PDX_ROTATION_FINGERPRINT_SIZE>;
 
 /// Persisted in the granules.
 enum class PdxIndexKind : UInt8
@@ -111,32 +106,11 @@ void checkParams(const PdxIndexParams & params)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported rotation kind {} of the pdx index", static_cast<UInt64>(params.rotation_kind));
 }
 
-/// The pruner owns the ADSampling rotation matrix (dimensions x dimensions floats). Task C5 shares one pruner per
-/// (dimensions, seed, kind) between all granules and queries through a cache; for now every granule and every query
-/// regenerates it, which the fingerprint check below already covers.
-std::shared_ptr<PDX::ADSamplingPruner> createPruner(const PdxIndexParams & params)
+/// The pruner owns the ADSampling rotation matrix (dimensions x dimensions floats). One pruner per
+/// (dimensions, seed, kind) is shared by all granules and queries of the process through `PdxPrunerCache`.
+std::shared_ptr<PDX::ADSamplingPruner> getPruner(const PdxIndexParams & params)
 {
-    return pdxCall(ErrorCodes::BAD_ARGUMENTS, "ADSamplingPruner", [&]
-    {
-        return std::make_shared<PDX::ADSamplingPruner>(params.dimensions, static_cast<int32_t>(params.rotation_seed));
-    });
-}
-
-RotationFingerprint rotationFingerprint(const PDX::ADSamplingPruner & pruner)
-{
-    const auto matrix = pruner.GetMatrix();
-    const size_t d = pruner.num_dimensions;
-    if (static_cast<size_t>(matrix.rows()) != d || static_cast<size_t>(matrix.cols()) != d)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The ADSampling rotation matrix is {}x{}, expected {}x{}", matrix.rows(), matrix.cols(), d, d);
-
-    RotationFingerprint fingerprint{};
-    for (size_t i = 0; i < PDX_ROTATION_FINGERPRINT_SIZE; ++i)
-    {
-        const size_t row = i * d / PDX_ROTATION_FINGERPRINT_SIZE;
-        const size_t column = (row + d / 2) % d;
-        fingerprint[i] = matrix(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(column));
-    }
-    return fingerprint;
+    return PdxPrunerCache::instance().getOrCreate({.dimensions = params.dimensions, .seed = params.rotation_seed, .kind = params.rotation_kind});
 }
 
 PDX::PDXIndexConfig makeCwidaConfig(const PdxIndexParams & params, PdxIndexKind kind, size_t rows)
@@ -194,8 +168,8 @@ public:
 
     [[nodiscard]] size_t memoryUsageBytes() const override
     {
-        /// The pruner is counted while every granule owns one (see `createPruner`).
-        return sizeof(*this) + index->GetInMemorySizeInBytes() + sizeof(*pruner) + pruner->GetAllocatedSizeInBytes();
+        /// The pruner is shared and accounted by the metric `VectorSimilarityIndexPdxPrunerCacheBytes`.
+        return sizeof(*this) + index->GetInMemorySizeInBytes();
     }
 
     void serialize(WriteBuffer & out) override
@@ -205,7 +179,7 @@ public:
         writeIntBinary(params.rotation_seed, out);
         writeIntBinary(params.n_probe_default, out);
         writeIntBinary(static_cast<UInt64>(num_vectors), out);
-        for (float value : rotationFingerprint(*pruner))
+        for (float value : PdxPrunerCache::fingerprint(*pruner))
             writeFloatBinary(value, out);
         writeIntBinary(static_cast<UInt8>(kind), out);
 
@@ -290,7 +264,7 @@ PdxGranuleIndexPtr buildCwidaGranuleIndex(const PdxIndexParams & params, std::ve
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The pdx index supports at most {} vectors per granule, got {}", std::numeric_limits<uint32_t>::max(), rows);
 
     const PdxIndexKind kind = rows < PDX_FLAT_INDEX_MAX_ROWS ? PdxIndexKind::Flat : PdxIndexKind::IVF;
-    std::shared_ptr<PDX::ADSamplingPruner> pruner = createPruner(params);
+    std::shared_ptr<PDX::ADSamplingPruner> pruner = getPruner(params);
     const PDX::PDXIndexConfig config = makeCwidaConfig(params, kind, rows);
 
     std::unique_ptr<PDX::IPDXIndex> index = pdxCall(ErrorCodes::BAD_ARGUMENTS, "BuildIndex", [&]
@@ -319,7 +293,7 @@ PdxGranuleIndexPtr loadCwidaGranuleIndex(const PdxIndexParams & params, ReadBuff
     UInt32 rotation_seed = 0;
     UInt32 n_probe_default = 0;
     UInt64 num_vectors = 0;
-    RotationFingerprint persisted_fingerprint{};
+    PdxRotationFingerprint persisted_fingerprint{};
     UInt8 kind_raw = 0;
 
     readIntBinary(metric_raw, in);
@@ -344,14 +318,14 @@ PdxGranuleIndexPtr loadCwidaGranuleIndex(const PdxIndexParams & params, ReadBuff
     if (num_vectors == 0 || num_vectors > std::numeric_limits<uint32_t>::max())
         throw Exception(ErrorCodes::INCORRECT_DATA, "Invalid number of vectors {} in a vector similarity index granule", num_vectors);
 
-    std::shared_ptr<PDX::ADSamplingPruner> pruner = createPruner(params);
+    std::shared_ptr<PDX::ADSamplingPruner> pruner = getPruner(params);
 
-    const RotationFingerprint fingerprint = rotationFingerprint(*pruner);
-    for (size_t i = 0; i < PDX_ROTATION_FINGERPRINT_SIZE; ++i)
-        if (!(std::fabs(fingerprint[i] - persisted_fingerprint[i]) <= PDX_ROTATION_FINGERPRINT_TOLERANCE))
-            throw Exception(ErrorCodes::INCORRECT_DATA,
-                "Vector similarity index granule was built by an incompatible build (rotation fingerprint mismatch at position {}: {} vs {}). Please drop the index and create it again.",
-                i, persisted_fingerprint[i], fingerprint[i]);
+    /// A different compiler, library version or floating point contraction produces another rotation matrix, and such
+    /// a granule must not be searched with the regenerated one.
+    if (!PdxPrunerCache::fingerprintMatches(*pruner, persisted_fingerprint))
+        throw Exception(ErrorCodes::INCORRECT_DATA,
+            "Vector similarity index granule was built by an incompatible build (rotation fingerprint mismatch: stored [{}], regenerated [{}]). Please drop the index and create it again.",
+            fmt::join(persisted_fingerprint, ", "), fmt::join(PdxPrunerCache::fingerprint(*pruner), ", "));
 
     std::unique_ptr<PDX::IPDXIndex> index;
     {
@@ -401,7 +375,7 @@ PdxPreparedQuery prepareCwidaQuery(const PdxIndexParams & params, const std::vec
     }
 
     PdxPreparedQuery query{.method = VectorSimilarityMethod::PDX, .metric_kind = params.metric_kind, .data = std::vector<float>(params.dimensions)};
-    std::shared_ptr<PDX::ADSamplingPruner> pruner = createPruner(params);
+    std::shared_ptr<PDX::ADSamplingPruner> pruner = getPruner(params);
     pdxCall(ErrorCodes::LOGICAL_ERROR, "PreprocessQuery", [&] { pruner->PreprocessQuery(normalized.data(), query.data.data()); });
     return query;
 }

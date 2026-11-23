@@ -3,6 +3,7 @@
 #if USE_USEARCH
 
 #include <usearch/index_plugins.hpp>
+#include <Storages/MergeTree/VectorSimilarity/PdxPrunerCache.h>
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnsNumber.h>
 #include <Common/BitHelpers.h>
@@ -1016,6 +1017,12 @@ MergeTreeIndexPtr vectorSimilarityIndexCreator(StorageMetadataPtr metadata_snaps
         pdx_params.metric_kind = getPdxMetricKind(metric_kind);
         if (has_four_args)
             pdx_params.n_probe_default = static_cast<UInt32>(std::min<UInt64>(args[3].safeGet<UInt64>(), std::numeric_limits<UInt32>::max()));
+#if USE_PDX
+        /// The rotation matrix of the `pdx` method is generated once per process; doing it here makes `CREATE` and
+        /// `ATTACH` pay for it instead of the first insert or query.
+        if (method == VectorSimilarityMethod::PDX)
+            PdxPrunerCache::instance().prewarm({.dimensions = pdx_params.dimensions, .seed = pdx_params.rotation_seed, .kind = pdx_params.rotation_kind});
+#endif
     }
     else if (has_four_args)
     {
