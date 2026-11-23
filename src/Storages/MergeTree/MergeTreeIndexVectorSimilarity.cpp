@@ -151,38 +151,38 @@ String methodToString(VectorSimilarityMethod method)
 }
 
 #if USE_PDX
-PDX::DistanceMetric getPdxDistanceMetric(unum::usearch::metric_kind_t metric_kind)
+PDXBond::DistanceMetric getPdxDistanceMetric(unum::usearch::metric_kind_t metric_kind)
 {
     switch (metric_kind)
     {
         case unum::usearch::metric_kind_t::l2sq_k:
-            return PDX::DistanceMetric::L2SQ;
+            return PDXBond::DistanceMetric::L2SQ;
         case unum::usearch::metric_kind_t::cos_k:
-            return PDX::DistanceMetric::COSINE;
+            return PDXBond::DistanceMetric::COSINE;
         default:
             throw Exception(ErrorCodes::INCORRECT_DATA, "PDX supports only L2Distance and cosineDistance");
     }
 }
 
-std::shared_ptr<PDX::PDXIndexF32> createPDXIndex(UInt64 dimensions, unum::usearch::metric_kind_t metric_kind)
+std::shared_ptr<PDXBond::PDXIndexF32> createPDXIndex(UInt64 dimensions, unum::usearch::metric_kind_t metric_kind)
 {
-    if (dimensions == 0 || dimensions > PDX::PDX_MAX_DIMS)
+    if (dimensions == 0 || dimensions > PDXBond::PDX_MAX_DIMS)
     {
         throw Exception(
             ErrorCodes::INCORRECT_DATA,
             "PDX supports dimensions from 1 up to {}, got {}",
-            PDX::PDX_MAX_DIMS,
+            PDXBond::PDX_MAX_DIMS,
             dimensions);
     }
 
-    PDX::PDXIndexConfig config;
+    PDXBond::PDXIndexConfig config;
     config.num_dimensions = static_cast<uint32_t>(dimensions);
     config.distance_metric = getPdxDistanceMetric(metric_kind);
 
-    return std::make_shared<PDX::PDXIndexF32>(config);
+    return std::make_shared<PDXBond::PDXIndexF32>(config);
 }
 
-void serializePDXIndex(std::shared_ptr<PDX::PDXIndexF32> index, WriteBuffer & ostr)
+void serializePDXIndex(std::shared_ptr<PDXBond::PDXIndexF32> index, WriteBuffer & ostr)
 {
     if (!index)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Attempt to serialize empty PDX index");
@@ -190,7 +190,7 @@ void serializePDXIndex(std::shared_ptr<PDX::PDXIndexF32> index, WriteBuffer & os
     index->serialize([&](const char * data, size_t size) { ostr.write(data, size); });
 }
 
-std::shared_ptr<PDX::PDXIndexF32> deserializePDXIndex(
+std::shared_ptr<PDXBond::PDXIndexF32> deserializePDXIndex(
     ReadBuffer & istr,
     UInt64 dimensions,
     unum::usearch::metric_kind_t metric_kind)
@@ -338,7 +338,7 @@ MergeTreeIndexGranuleVectorSimilarity::MergeTreeIndexGranuleVectorSimilarity(
     USearchIndexWithSerializationPtr hnsw_index_
 #if USE_PDX
     ,
-    std::shared_ptr<PDX::PDXIndexF32> pdx_index_
+    std::shared_ptr<PDXBond::PDXIndexF32> pdx_index_
 #endif
     )
     : index_name(index_name_)
@@ -963,7 +963,7 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
         for (size_t i = 0; i < parameters->reference_vector.size(); ++i)
             reference_vector[i] = static_cast<float>(parameters->reference_vector[i]);
 
-        PDX::SearchStats search_stats;
+        PDXBond::SearchStats search_stats;
         auto search_result = granule->pdx_index->search(reference_vector.data(), limit, &search_stats);
 
         ProfileEvents::increment(ProfileEvents::PDXSearchCount);

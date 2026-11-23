@@ -40,7 +40,7 @@
 #include <string>
 #include <vector>
 
-namespace PDX
+namespace PDXBond
 {
 
 /// Guards against absurd index definitions; the integration layer validates user input

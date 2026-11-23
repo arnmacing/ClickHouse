@@ -29,7 +29,7 @@ The `pdx` method implements the PDX algorithm from the paper: L. Kuffo, E. Kripp
 `MergeTreeIndexVectorSimilarity` stores `VectorSimilarityMethod` and dispatches all lifecycle operations by method:
 
 - `hnsw`: existing USearch path.
-- `pdx`: PDX path using `PDX::PDXIndexF32` from `contrib/pdx`.
+- `pdx`: PDX path using `PDXBond::PDXIndexF32` from `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.h`.
 
 Dispatch points:
 
@@ -41,7 +41,7 @@ Dispatch points:
 
 ## The PDX algorithm {#the-pdx-algorithm}
 
-The implementation lives in `contrib/pdx/include/pdx/index.hpp` (header-only, no dependencies) and consists of three components from the paper:
+The implementation lives in `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.h` (header-only, no dependencies) and consists of three components from the paper:
 
 **PDX layout.** Vectors are stored in blocks of 64, dimension-major within a block: the value of dimension `d` of lane `l` in block `b` lives at `block_data[(b * D + d) * 64 + l]`. One dimension of all 64 vectors of a block is contiguous in memory, which makes the per-dimension distance kernel a tight loop over 64 independent accumulators that the compiler auto-vectorizes (no horizontal reduction).
 
@@ -83,7 +83,7 @@ Three `ProfileEvents` expose the effectiveness of the pruning:
 
 ## Source layout {#source-layout}
 
-- Algorithm implementation: `contrib/pdx/include/pdx/index.hpp`
+- Algorithm implementation: `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.h`
 - Integration logic: `src/Storages/MergeTree/MergeTreeIndexVectorSimilarity.{h,cpp}`
 - Build wiring:
   - `contrib/pdx-cmake/CMakeLists.txt`
