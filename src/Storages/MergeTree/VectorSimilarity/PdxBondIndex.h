@@ -30,9 +30,10 @@
 /// serialized data) are reported to the caller, which is expected to throw a proper
 /// ClickHouse exception.
 
+#include <base/defines.h>
+
 #include <algorithm>
 #include <atomic>
-#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -100,8 +101,8 @@ public:
     explicit PDXIndexF32(PDXIndexConfig config_)
         : config(config_)
     {
-        assert(config.num_dimensions > 0);
-        assert(config.num_dimensions <= PDX_MAX_DIMS);
+        chassert(config.num_dimensions > 0);
+        chassert(config.num_dimensions <= PDX_MAX_DIMS);
     }
 
     /// Transposes row-major input vectors into the PDX layout and computes the
@@ -109,8 +110,8 @@ public:
     /// For the cosine metric the vectors are normalized first (see header comment).
     void buildIndex(const float * embeddings, size_t num_embeddings_)
     {
-        assert(num_embeddings_ == 0 || embeddings != nullptr);
-        assert(num_embeddings_ <= std::numeric_limits<uint32_t>::max());
+        chassert(num_embeddings_ == 0 || embeddings != nullptr);
+        chassert(num_embeddings_ <= std::numeric_limits<uint32_t>::max());
 
         num_embeddings = num_embeddings_;
         const size_t dims = config.num_dimensions;
@@ -181,7 +182,7 @@ public:
         const std::atomic<float> * external_bound = nullptr,
         float external_bound_scale = 1.0f) const
     {
-        assert(query != nullptr);
+        chassert(query != nullptr);
 
         if (knn == 0 || num_embeddings == 0)
             return {};
@@ -211,7 +212,7 @@ public:
         const std::vector<size_t> & passing_row_ids,
         SearchStats * stats = nullptr) const
     {
-        assert(query != nullptr);
+        chassert(query != nullptr);
 
         if (knn == 0 || num_embeddings == 0 || passing_row_ids.empty())
             return {};

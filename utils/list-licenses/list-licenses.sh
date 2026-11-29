@@ -76,6 +76,8 @@ process_library() {
          echo "Public Domain") ||
         (${GREP_CMD} -q -F 'BSD' "$LIB_LICENSE" &&
          echo "BSD") ||
+        (${GREP_CMD} -q -F 'Mozilla Public License' "$LIB_LICENSE" &&
+         echo "MPL") ||
         (${GREP_CMD} -q -F 'Lesser General Public License' "$LIB_LICENSE" &&
          echo "LGPL") ||
         (${GREP_CMD} -q -F 'General Public License' "$LIB_LICENSE" &&

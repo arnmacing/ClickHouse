@@ -1,14 +1,52 @@
 ---
-description: 'Developer guide describing how the `pdx` method is integrated into the `vector_similarity` index in MergeTree'
+description: 'Developer guide describing how the `pdx` and `pdx_bond` methods are integrated into the `vector_similarity` index in MergeTree'
 sidebarTitle: 'Vector search PDX integration'
 slug: /development/vector-search-pdx-integration
 title: 'Vector search PDX integration'
 doc_type: 'guide'
 ---
 
-This document describes how `vector_similarity` works in MergeTree and how the `pdx` method is integrated.
+This document describes how the `vector_similarity` index works in MergeTree and how its two PDX methods are integrated:
 
-The `pdx` method implements the PDX algorithm from the paper: L. Kuffo, E. Krippner, P. Boncz. "PDX: A Data Layout for Vector Similarity Search", SIGMOD 2025 ([arXiv:2503.04422](https://arxiv.org/abs/2503.04422)). It is an implementation of the published algorithm written for ClickHouse, not a vendored third-party library.
+- `pdx`: the library [cwida/PDX](https://github.com/cwida/PDX) by the authors of the paper L. Kuffo, E. Krippner, P. Boncz,
+  "PDX: A Data Layout for Vector Similarity Search", SIGMOD 2025 ([arXiv:2503.04422](https://arxiv.org/abs/2503.04422)).
+  Every index granule is an IVF index (k-means clusters in the PDX layout, searched with the PDXearch kernel and the
+  probabilistic ADSampling pruning) or, for small granules, a flat index.
+- `pdx_bond`: an in-house, header-only implementation of the same paper (`PDXBond::PDXIndexF32`) that keeps every granule
+  flat (one block sequence in the PDX layout) and prunes exactly with the PDX-BOND dimension ordering. It is the
+  reference point of the research: no library, no k-means, no probabilistic pruning.
+
+Both methods share the interface `IPdxGranuleIndex` (`src/Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.h`), the
+granule format, the shared pruning bound and the pre-filter by primary key described below. The method `hnsw` (USearch)
+is unchanged and serves as the baseline.
+
+## Vendored libraries {#vendored-libraries}
+
+The method `pdx` needs four header-only libraries, all added as submodules under `contrib/` and wired through
+`contrib/<name>-cmake/CMakeLists.txt` (see `contrib/CMakeLists.txt`, option `ENABLE_PDX`, on by default with
+`ENABLE_LIBRARIES`; `USE_PDX` in `system.build_options`):
+
+| Submodule | Pin | Upstream | License | Role |
+|---|---|---|---|---|
+| `contrib/pdx` | `6fa0058` | `https://github.com/cwida/PDX.git` | MIT | the IVF index, the PDXearch kernels and the ADSampling pruner |
+| `contrib/superkmeans` | `f00b556` | `https://github.com/lkuffo/SuperKMeans.git` | MIT | the (hierarchical) k-means that partitions a granule into clusters |
+| `contrib/eigen` | `5.0.0` | `https://github.com/eigen-mirror/eigen.git` | MPL-2.0 (`EIGEN_MPL2_ONLY`) | GEMM inside k-means and the rotation of the vectors, Householder QR for the rotation matrix |
+| `contrib/numkong` | `v7.8.3` | `https://github.com/ashvardanian/NumKong.git` | Apache-2.0 | f16 casts (`numkong/cast.h`) for cwida/PDX; the u8/u4 GEMM kernels of SuperKMeans, unused on the f32 path |
+
+The upstream URLs are used directly (no ClickHouse forks) because none of the libraries needs a patch: the two
+integration tweaks are done around them. SuperKMeans unconditionally includes `<cpuinfo.h>` and `ruy/ruy.h` for its
+8-bit quantizers, which ClickHouse never instantiates; instead of vendoring pytorch/cpuinfo and google/ruy,
+`contrib/superkmeans-cmake/stubs/` provides minimal headers with the handful of declarations SuperKMeans references
+(`cpuinfo_has_x86_amx_int8` reports "no AMX", the ruy entry points abort if ever reached). The scalar kernel variant of
+`pdx` uses shadow headers in `contrib/pdx-cmake/scalar/` ([Kernel variants](#kernel-variants)). Eigen is built with
+`EIGEN_MPL2_ONLY` (the LGPL modules are never instantiated), `EIGEN_DONT_PARALLELIZE` and a 64 KiB stack allocation
+limit; NumKong with `NK_DYNAMIC_DISPATCH=0` (inline functions for the ISA level of the including unit) and SVE/SME off;
+SuperKMeans with `SKMEANS_GEMM_EIGEN=1`, without an `SKMEANS_EXECUTOR_*` definition (its default executor is the serial
+one) and without `HAS_FFTW` (the ADSampling rotation is always the dense matrix, never the DCT variant).
+`utils/list-licenses/list-licenses.sh` classifies the four as MIT, MIT, MPL and Apache.
+
+The library headers are included by exactly three translation units (`PdxIndexWrapper.cpp`, `PdxIndexWrapperScalar.cpp`,
+`PdxPrunerCache.cpp`), so that `MergeTreeIndexVectorSimilarity.cpp` stays light; `PdxBondIndex.h` has no third-party dependencies.
 
 ## Execution path {#execution-path}
 
@@ -24,24 +62,31 @@ The `pdx` method implements the PDX algorithm from the paper: L. Kuffo, E. Kripp
    - Result row offsets are converted to mark ranges and injected into vector-search hints.
 5. During row-level read, `MergeTreeRangeReader::fillDistanceColumnAndFilterForVectorSearch` computes `_distance` and final filtering/reranking behavior.
 
-## Method dispatch (`hnsw` / `pdx`) {#method-dispatch-hnsw-pdx}
+## Method dispatch (`hnsw` / `pdx` / `pdx_bond`) {#method-dispatch-hnsw-pdx}
 
-`MergeTreeIndexVectorSimilarity` stores `VectorSimilarityMethod` and dispatches all lifecycle operations by method:
+`MergeTreeIndexVectorSimilarity` stores `VectorSimilarityMethod` (`HNSW`, `PDX`, `PDX_BOND`; the values are persisted in
+the granules) and dispatches all lifecycle operations by method:
 
-- `hnsw`: existing USearch path.
-- `pdx`: PDX path using `PDXBond::PDXIndexF32` from `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.h`.
+- `hnsw`: existing USearch path (`USearchIndexWithSerialization`).
+- `pdx` and `pdx_bond`: the type-erased `IPdxGranuleIndex` behind `buildPdxGranuleIndex`, `loadPdxGranuleIndex` and
+  `preparePdxQuery` (`PdxIndexWrapper.h`), which dispatch to `PdxIndexWrapper.cpp` (cwida/PDX) or `PdxBondIndex.cpp`.
 
 Dispatch points:
 
 - `createIndexGranule`
 - `createIndexAggregator`
 - `createIndexCondition`
-- `MergeTreeIndexAggregatorVectorSimilarity::update`
+- `MergeTreeIndexAggregatorVectorSimilarity::update` and `getGranuleAndReset`
 - `MergeTreeIndexConditionVectorSimilarity::calculateApproximateNearestNeighbors`
 
-## The PDX algorithm {#the-pdx-algorithm}
+The index definition is `vector_similarity('pdx', <distance_function>, <dimensions>[, <n_probe>])` or
+`vector_similarity('pdx_bond', <distance_function>, <dimensions>)`; the distance functions are `L2Distance` and
+`cosineDistance`. `PdxIndexParams` (dimensions, metric, default `n_probe`, rotation seed and kind) is derived from the
+definition once and is the same for every granule.
 
-The implementation lives in `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.h` (header-only, no dependencies) and consists of three components from the paper:
+## The `pdx_bond` core {#the-pdx-algorithm}
+
+The implementation lives in `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.h` (header-only, no third-party dependencies) and consists of three components from the paper:
 
 **PDX layout.** Vectors are stored in blocks of 64, dimension-major within a block: the value of dimension `d` of lane `l` in block `b` lives at `block_data[(b * D + d) * 64 + l]`. One dimension of all 64 vectors of a block is contiguous in memory, which makes the per-dimension distance kernel a tight loop over 64 independent accumulators that the compiler auto-vectorizes (no horizontal reduction).
 
@@ -49,32 +94,122 @@ The implementation lives in `src/Storages/MergeTree/VectorSimilarity/PdxBondInde
 
 **PDX-BOND dimension ordering.** Dimensions are grouped into zones of 16 consecutive dimensions; per query, zones are ranked by the distance-to-means criterion (how far the query value is from the per-dimension mean of the stored data). The most discriminative dimensions for this query are scanned first, so pruning fires earlier. No preprocessing of the data is required.
 
-**Metrics.** `L2Distance` is searched natively. `cosineDistance` is reduced to exact L2 search on the unit sphere: vectors are normalized at build time, the query is normalized at search time, and `cosineDistance = L2^2 / 2` on normalized vectors. `dotProduct` is not supported by the `pdx` method.
+**Metrics.** `L2Distance` is searched natively. `cosineDistance` is reduced to exact L2 search on the unit sphere: vectors are normalized at build time, the query is normalized at search time, and `cosineDistance = L2^2 / 2` on normalized vectors. `dotProduct` is not supported by either PDX method.
 
-## Storage format and compatibility {#storage-format-and-compatibility}
+The core also implements the external pruning bound and the filtered search by positions that the sections
+[Shared pruning bound](#shared-pruning-bound) and [Prefilter by primary key](#prefilter-by-primary-key) describe.
 
-`MergeTreeIndexGranuleVectorSimilarity` persistence is versioned at the ClickHouse level.
+## Granule format {#storage-format-and-compatibility}
 
-- Version `1`: legacy format (HNSW-only payload).
-- Version `2`: adds an explicit method tag (`hnsw`/`pdx`) after the version, followed by the dimensions header and the method payload.
+`MergeTreeIndexGranuleVectorSimilarity` persistence is versioned at the ClickHouse level (`FILE_FORMAT_VERSION`):
 
-The PDX payload contains a magic number, a payload version, the metric, the dimensions, the number of vectors, the per-dimension means (for PDX-BOND), the per-block centroids (for the block visit order) and the block data. Serialization goes directly through `WriteBuffer`/`ReadBuffer`, so PDX indexes work on all disk types, including remote and encrypted disks.
+- Version `1`: legacy format (HNSW-only payload): version, dimensions, USearch payload.
+- Version `2`: the intermediate format of the PDX prototype; it is rejected with `FORMAT_VERSION_TOO_OLD`.
+- Version `3` (current): `version` (`UInt64`), `method` tag (`UInt8`: `0` HNSW, `1` PDX, `2` PDX_BOND), `dimensions`
+  (`UInt64`), then the method payload.
+
+The payload of method `pdx` (`PdxCwidaGranuleIndex::serialize` in `PdxIndexWrapperImpl.inc`):
+
+| Field | Type | Checked at load against |
+|---|---|---|
+| metric | `UInt8` (`0` L2SQ, `1` COSINE) | the index definition |
+| rotation kind | `UInt8` (`0` dense seeded matrix; `1` reserved for FhtKac) | the index definition |
+| rotation seed | `UInt32` (42 by default) | the index definition |
+| default `n_probe` | `UInt32` (fourth argument, `0` if absent) | informational |
+| number of vectors | `UInt64` | `> 0`, fits `UInt32` |
+| rotation fingerprint | 16 `Float32` | the regenerated matrix, tolerance `1e-4` per element |
+| index kind | `UInt8` (`0` flat, `1` IVF) | known values |
+| cwida/PDX stream | `IPDXIndex::SaveToStream` (its own header with the library config, centroids, row id mapping, clusters) | `LoadPDXIndexFromStream` |
+| trailer | `UInt32` `0x45584450` (`"PDXE"`) | detects a desynchronisation between the bytes the library wrote and the bytes it consumed |
+
+The fingerprint is a sample of the ADSampling rotation matrix of the shared pruner (`PdxPrunerCache`): a different
+compiler, library version or floating point contraction produces another matrix, and a granule rotated with one matrix
+must not be searched with a query rotated with another one, so such a granule fails to load with `INCORRECT_DATA` and
+a message asking to rebuild the index. The library stream passes through `WriteBufferStreamBuf` / `ReadBufferStreamBuf`
+(`PdxStreams.h`), `std::iostream` adapters over the compressed index stream of the part, so the indexes work on every
+disk type. The library compacts its clusters while saving (`serialize` is not const).
+
+The payload of method `pdx_bond` (`PDXIndexF32::serialize`): magic `0x32584450` (`"PDX2"`), payload version `2`,
+metric, dimensions, number of vectors, the per-dimension means (for PDX-BOND), the per-block means (the block visit
+order) and the block data in the PDX layout.
 
 Compatibility rules:
 
-- Existing HNSW parts written with version `1` are still readable.
-- New parts are written with version `2`.
-- Method mismatch between index metadata and persisted payload fails with a clear error and requires an index rebuild.
+- Existing HNSW parts written with version `1` are still readable; new parts are written with version `3`.
+- A method mismatch between the index definition and the persisted payload, a metric, dimension or rotation mismatch, a
+  fingerprint mismatch and a wrong trailer all fail with `INCORRECT_DATA` and require an index rebuild
+  (`ALTER TABLE ... MATERIALIZE INDEX` after dropping and re-adding it).
+- The in-memory size of a loaded granule (`IPdxGranuleIndex::memoryUsageBytes`, the weight in the vector similarity
+  index cache) is about the uncompressed size of its payload: the vectors are stored as `Float32` in both cores.
 
-## Number of probed clusters (`n_probe`) {#number-of-probed-clusters-n-probe}
+## Build path {#build-path}
 
-A granule of the `pdx` method (cwida/PDX) with at least 2048 vectors is an IVF index: the vectors are partitioned by k-means into about one cluster per 256 vectors (at least 8, at most 4096 clusters per granule). A search ranks the clusters of the granule by the distance of the query to their centroids once (`GetClustersAccessOrder`), and then scans the `n_probe` nearest ones in that order with the PDXearch kernel and ADSampling pruning (`BeginIterativeSearch`, one `Next(1)` per cluster). The number of clusters to probe is resolved per query and granule in `resolveNProbe` (`PdxIndexWrapper.cpp`):
+`MergeTreeIndexAggregatorVectorSimilarity::update` appends the vectors of every block to one row-major
+`std::vector<float>` (`pdx_embeddings`, converted from `Float32`, `Float64` or `BFloat16`, each vector checked for
+`NaN` and infinities), and `getGranuleAndReset` builds the granule from it when the index granule is complete
+(`GRANULARITY` x `index_granularity` rows, fewer in the last granule of a part). The vector is moved into the build and
+released before the granule object is created.
+
+Method `pdx` (`buildCwidaGranuleIndex`):
+
+- **Flat / IVF rule.** A granule with fewer than 2048 vectors becomes a `FlatIndex` (one cluster, scanned exactly by the
+  library without pruning); otherwise a `PDXIndexF32` (IVF) with `ceil(rows / 256)` clusters, at least 8 and at most 4096,
+  i.e. about 256 vectors per cluster. The counts are the constants `PDX_FLAT_INDEX_MAX_ROWS`, `PDX_ROWS_PER_CLUSTER`,
+  `PDX_MIN_CLUSTERS`, `PDX_MAX_CLUSTERS` in `PdxIndexWrapper.cpp`.
+- **Preprocessing.** The vectors are normalized (cosine metric) and rotated with the ADSampling matrix of the shared
+  pruner *in place*, block by block of 2048 rows through a scratch buffer (the rotation is a GEMM), and handed to the
+  library with `is_data_transformed = true`. Without this the library allocates a transformed copy of the whole granule
+  (two copies for the cosine metric) next to the raw one. The library then copies the vectors into its clusters, so the
+  peak of a build is about twice the raw size of the granule (`rows * dimensions * 4` bytes) plus the working set of
+  k-means. All large buffers of the library go through `PdxMemoryAllocator` (`Allocator<false>`), so they are accounted
+  in the memory tracker of the mutation or insert like the ClickHouse-side buffers.
+- **k-means.** `PDXIndexConfig`: `kmeans_iters = 8`, `hierarchical_indexing = true` (SuperKMeans builds meso-clusters
+  first, then the fine clusters inside them: 3 + 5 iterations, no sampling), `expect_appends = false` (a built cluster
+  gets one spare slot instead of the capacity for appends), `centroid_quantization = F32`, `seed` = the rotation seed.
+- **Executor.** `BuildIndex` runs on the executor `PdxThreadPoolExecutor` over the global
+  `getBuildVectorSimilarityIndexThreadPool` (server setting `max_build_vector_similarity_index_thread_pool_size`,
+  `0` = number of cores), the same pool that builds HNSW indexes, so simultaneous builds do not oversubscribe the
+  machine. Every `ParallelFor` of the library schedules one task per worker through `ThreadPoolCallbackRunnerLocal`
+  (the tasks are attached to the thread group of the build, so their memory is accounted to it) and waits for all of
+  them before it returns, so the lambdas of the library may reference the stack of the caller. The library sizes some
+  per-worker buffers by `NumWorkers` (one cluster per worker during the population of the clusters). With a pool of
+  size 1 the library runs its default serial executor. The granule keeps the executor alive as long as the index exists,
+  because the library also asks for it when saving.
+- The index is built once per granule and never appended to: the library's `Append` path is not used, and a merge
+  rebuilds the granules of the merged part from the rows.
+
+Method `pdx_bond` (`buildPdxBondGranuleIndex`): `PDXIndexF32::buildIndex` copies the vectors into blocks of 64 in the
+PDX layout (the last block padded with zeros), computing the per-dimension and per-block means on the way; cosine
+vectors are normalized while copying. Serial, no clustering.
+
+## Search path {#search-path}
+
+`MergeTreeIndexConditionVectorSimilarity` prepares the reference vector once per query (`preparePdxQuery`): for `pdx`
+it is normalized (cosine) and rotated with the shared pruner (`PreprocessQuery`), for `pdx_bond` it is passed as is
+(the core normalizes for the cosine metric itself). Then `calculateApproximateNearestNeighbors` is called per granule
+with a `PdxSearchRequest` (the prepared query, `k`, `n_probe`, the optional row id restriction and the optional shared
+bound) and returns `NearestNeighbours` (row ids = positions in the granule, distances in the units of the distance
+function: squared L2 for `L2Distance`, like HNSW, and the cosine distance). The loaded granules live in the vector
+similarity index cache and are shared by concurrent queries, so all per-query state is kept outside the index.
+
+### Number of probed clusters (`n_probe`) {#number-of-probed-clusters-n-probe}
+
+A granule of the `pdx` method with at least 2048 vectors is an IVF index: the vectors are partitioned by k-means into about one cluster per 256 vectors (at least 8, at most 4096 clusters per granule). A search ranks the clusters of the granule by the distance of the query to their centroids once (`GetClustersAccessOrder`), and then scans the `n_probe` nearest ones in that order with the PDXearch kernel and ADSampling pruning (`BeginIterativeSearch`, one `Next(1)` per cluster). The number of clusters to probe is resolved per query and granule in `resolveNProbe` (`PdxIndexWrapperImpl.inc`):
 
 1. the query setting `vector_search_pdx_n_probe`, if it is not `0`;
 2. otherwise the optional fourth argument of the index definition, `vector_similarity('pdx', <distance_function>, <dimensions>, <n_probe>)`, if given (it must be a `UInt64` greater than `0`);
 3. otherwise the automatic value: 5% of the clusters of the granule, rounded up, at least one.
 
 The result is clamped to `[1, clusters of the granule]`: a value of at least the number of clusters probes every cluster, which makes the IVF search exact up to the (almost lossless) ADSampling pruning. Granules with fewer than 2048 vectors hold a flat index with a single cluster and ignore `n_probe`, as does the method `pdx_bond`, whose granules are always flat. The number of probes is applied per search cursor and never written into the shared, cached granule index (`IPDXIndex::SetNProbe` is not used), so concurrent queries with different settings do not interfere.
+
+### Iterative search {#iterative-search}
+
+The cursor of the library (`IIterativeSearch`) is driven one cluster per step: before every `Next(1)` the shared bound
+is injected into the local heap (see below), after it the number of vectors of the probed cluster is added to the
+statistics. The library searches the cosine metric as squared L2 on the unit sphere (`cosineDistance = L2^2 / 2`), so the
+result distances are halved and the bound is doubled on the way in. The only member of the shared index the search
+writes is a relaxed atomic access counter of a cluster. For `pdx_bond`, `PDXIndexF32::search` runs the PDXearch loop
+over the blocks of the granule in the order of the block means.
 
 ## Shared pruning bound {#shared-pruning-bound}
 
@@ -122,6 +257,21 @@ Both kernel units (`PdxIndexWrapper.cpp`, `PdxIndexWrapperScalar.cpp`) and `PdxB
 
 The variant is chosen when a granule is loaded into the vector similarity index cache, from the setting of the query that loads it, and the granule keeps it (`IPdxGranuleIndex::kernelVariant`). The scalar unit holds only the search path: granules are always built, and queries always prepared (normalized and rotated), by the `auto` unit, and the scalar unit copies the rotation matrix of the shared pruner into a pruner of its own namespace once per index definition. The protocol of an experiment is therefore `SYSTEM DROP VECTOR SIMILARITY INDEX CACHE`, then the queries with `SETTINGS vector_search_pdx_kernels = 'scalar'` (or `'auto'`). A query whose setting differs from the variant of a cached granule is searched with the cached kernels; it increments the ProfileEvent `PDXSearchKernelVariantMismatch` once per such granule search and logs a warning once per granule. The results of both variants are identical up to floating point rounding; the test `05837_vector_search_pdx_kernels.sh` checks them against the exact scan for both metrics and the mismatch counter along the protocol. The setting is ignored by `hnsw` and `pdx_bond`.
 
+## Settings {#settings}
+
+| Setting | Default | Methods | Effect |
+|---|---|---|---|
+| `vector_search_pdx_n_probe` | `0` | `pdx` | clusters probed per IVF granule; `0` = the fourth argument of the index definition, else 5% of the clusters, at least one; at least the number of clusters = all of them ([n_probe](#number-of-probed-clusters-n-probe)) |
+| `vector_search_pdx_shared_pruning_bound` | `1` | `pdx`, `pdx_bond` | share the k-th best distance between the granules and parts of a query ([Shared pruning bound](#shared-pruning-bound)) |
+| `vector_search_pdx_prefilter_by_primary_key` | `1` | `pdx`, `pdx_bond` | search the granules of a part restricted to the marks the primary key kept instead of skipping the index ([Prefilter by primary key](#prefilter-by-primary-key)) |
+| `vector_search_pdx_kernels` | `auto` | `pdx` | `auto` or `scalar` distance kernels, applied when a granule is loaded into the cache ([Kernel variants](#kernel-variants)) |
+
+The generic vector search settings apply as to HNSW: `vector_search_index_fetch_multiplier`, `vector_search_with_rescoring`,
+`vector_search_filter_strategy`, `max_limit_for_vector_search_queries`, `max_threads_for_indexes` (granules of different
+parts are searched in parallel). `hnsw_candidate_list_size_for_search` has no effect on the PDX methods. The server
+setting `max_build_vector_similarity_index_thread_pool_size` sizes the build pool ([Build path](#build-path)), and
+`vector_similarity_index_cache_size` the cache of loaded granules.
+
 ## Observability {#observability}
 
 The following `ProfileEvents` describe the searches in PDX indexes (`system.query_log` has them per query):
@@ -137,22 +287,99 @@ The following `ProfileEvents` describe the searches in PDX indexes (`system.quer
 - `VectorSearchCandidatesReturned`: candidate rows returned by all searched granules (all methods); the shared bound makes it drop below `k * granules`.
 - `PDXSearchScannedValues` and `PDXSearchPrunedVectors`: the effectiveness of the pruning, reported only by `pdx_bond`: the number of (vector, dimension) values visited (a search without pruning visits `rows * dimensions` values) and the number of vectors discarded by the pruning bound before all their dimensions were visited. cwida/PDX keeps no per-query counters (its `GetNumVectorsAccessed` is cumulative over the lifetime of the shared granule index), so these two stay `0` for the method `pdx`.
 
+Metrics (`system.metrics`): `VectorSimilarityIndexCacheBytes` and `VectorSimilarityIndexCacheCells` cover the loaded
+granules of all methods (weight `memoryUsageBytes` of the granule plus a small per-entry overhead);
+`VectorSimilarityIndexPdxPrunerCacheBytes` is the size of the ADSampling rotation matrices held by `PdxPrunerCache`
+(one `dimensions x dimensions` `Float32` matrix per (dimensions, seed) of the `pdx` indexes of the process, plus the
+copy of the scalar unit when it is used; they are never evicted). The build of a granule is visible in `system.part_log`
+(`MutatePart` / `NewPart`: `duration_ms`, `peak_memory_usage`) and in the trace log (`Wrote vector similarity index
+(method=pdx, dimensions=..., vectors=...)`, `Loaded vector similarity index (..., kernels=...)`).
+
+## Tests {#tests}
+
+Stateless tests (tag `use-pdx`; on a build without PDX they print their reference):
+
+- `02354_vector_search_pdx_smoke.sh`: smoke test of both methods on flat granules, DDL validation.
+- `05830_vector_search_pdx_ivf_accuracy.sh`: planted neighbours in IVF granules, L2 and cosine, `n_probe` all and automatic, recall on random data.
+- `05831_vector_search_pdx_n_probe_monotonic.sh`: recall does not decrease with `n_probe`; `PDXSearchClustersProbed` equals `n_probe` x granules.
+- `05832_vector_search_pdx_multi_granule_parts.sh`: several parts and granules, `OPTIMIZE FINAL`.
+- `05833_vector_search_pdx_detach_attach.sql`: granules re-read from disk after `DETACH` / `ATTACH`.
+- `05834_vector_search_pdx_bond_vs_pdx.sh`: both methods on the same data, DDL validation of three and four arguments.
+- `05835_vector_search_pdx_shared_bound.sh`: the shared pruning bound ([above](#shared-pruning-bound)).
+- `05836_vector_search_pdx_prefilter_pk.sh`: the pre-filter by primary key ranges ([above](#prefilter-by-primary-key)).
+- `05837_vector_search_pdx_kernels.sh`: the `auto` / `scalar` kernel variants (`no-parallel`: the global cache is dropped along the protocol).
+- `05838_vector_search_pdx_build_memory.sh`: the build of a 32768 x 256 granule of both methods stays within `max_memory_usage` = 3 x the raw size of the granule + 16 MiB, and the loaded granule weighs about its uncompressed payload in the cache.
+- `02354_vector_search_index_creation_negative.sql`: the negative DDL cases of the PDX methods next to the HNSW ones.
+
+Unit tests (`src/Storages/MergeTree/tests/gtest_pdx_streams.cpp`, `gtest_pdx_pruner_cache.cpp`): the stream adapters and
+the fingerprint of the rotation against a reference build. Performance test: `tests/performance/vector_search_pdx.xml`.
+
+## Known limitations {#known-limitations}
+
+- **ADSampling is probabilistic.** The pruning of cwida/PDX is a hypothesis test on the partially computed distance of
+  the rotated vector (aggressiveness `epsilon_0 = 2.1`): a true neighbour whose distance is within a few percent of the
+  k-th best can be discarded even when every cluster is probed. The loss is rare (the library states a recall loss
+  below 0.005; on SIFT1M with `n_probe` = all, 1 neighbour out of 2000 at k = 10 was replaced by one 0.2% farther,
+  deterministically for the fixed rotation seed) but it means that `pdx` is not exact at `n_probe` = all: an
+  `epsilon`-recall of about `0.999` is the expected ceiling, while `pdx_bond` (exact pruning) and the exact scan give
+  `1.0`. With the shared bound the k-th distance is tight from the second granule on, so the effect concentrates on the
+  k-th row.
+- **Index size.** Both cores store the vectors as `Float32` in the PDX layout, which the generic compression codecs do
+  not shrink: the index of a column takes about its uncompressed size on disk (about three times a `ZSTD`-compressed
+  `Array(Float32)` column of random data), plus centroids and row id mappings for `pdx`, against roughly the column
+  size for an HNSW graph with `bf16` quantization. The loaded granules weigh the same in the vector similarity index
+  cache, so `vector_similarity_index_cache_size` must hold the granules of the searched parts.
+- **Cosine via normalisation.** `cosineDistance` is searched as squared L2 on the unit sphere; vectors are normalized
+  at build time (and the stored vectors are not changed), so a zero vector stays zero and is at distance 1 from everything.
+  `dotProduct` is not supported.
+- **No quantization.** Neither `u8` nor the SAQ quantizer of cwida/PDX is exposed; the HNSW quantization argument is
+  rejected for the PDX methods.
+- **No general `WHERE` pre-filter.** Only ranges of the primary key are pushed into the granule search
+  ([above](#prefilter-by-primary-key)); any other `WHERE` is a post-filter, as for HNSW.
+- **Build cost.** The k-means of a granule is memory bound by about twice its raw size and, with a pool of size 1,
+  CPU bound by the serial k-means (about 11 s for 131072 x 1536 on one Apple M-series core); `GRANULARITY` is the knob:
+  the granule size is `GRANULARITY x index_granularity` rows.
+- **Degenerate data.** The hierarchical k-means of SuperKMeans does not handle a granule whose vectors are all
+  identical (for example constant arrays under the cosine metric, which normalize to the same point) and the server
+  may fail with a segmentation fault in `CompactMesoclusterToBuffer`; such data is not a vector search use case, but
+  a check before the build is an open item.
+- **Kernel variant per cache entry.** A granule keeps the kernels it was loaded with; a mixed cache is possible when
+  queries with different `vector_search_pdx_kernels` run concurrently ([above](#kernel-variants)).
+
+## How to benchmark {#how-to-benchmark}
+
+- `tests/performance/vector_search_pdx.xml` compares the exact scan, `hnsw` (`hnsw_candidate_list_size_for_search`
+  in {64, 256}), `pdx` (`vector_search_pdx_n_probe` in {4, 16, 64}) and `pdx_bond` on 200000 random 100-dimensional
+  vectors with `GRANULARITY 8` (IVF granules of 65536 rows), with and without a post-filter; it runs through
+  `tests/performance/` like every other performance test.
+- `ci/jobs/vector_search_stress_tests.py` (the "vector search stress" CI job) builds the index on a real dataset,
+  generates a truth set by exact search and reports recall and latency; `index_type` selects `hnsw`, `pdx` or
+  `pdx_bond`, `n_probe` the fourth argument of the `pdx` definition and the search setting.
+- For an experiment on one machine: load the dataset into one table per method with the same `GRANULARITY`, run
+  `SYSTEM DROP VECTOR SIMILARITY INDEX CACHE`, warm the cache with one query, then run the query set with
+  `clickhouse-benchmark` and read the quantiles and the `ProfileEvents` above from `system.query_log`
+  (`FilteringMarksWithSecondaryKeysMicroseconds` is the index analysis time, `read_rows` the rows the candidates cost);
+  `system.part_log` has the build time and peak memory, `system.data_skipping_indices` the index size, and
+  `system.metrics` the cache size after the warm-up. Compare `pdx` at several `n_probe` with `hnsw` at several
+  `hnsw_candidate_list_size_for_search` at equal recall against the exact scan.
+
 ## PDX integration constraints {#pdx-integration-constraints}
 
-- `pdx` is available only when `USE_PDX=1` (CMake option `ENABLE_PDX`, on by default with `ENABLE_LIBRARIES`).
+- `pdx` and `pdx_bond` are available only when `USE_PDX=1` (CMake option `ENABLE_PDX`, on by default with `ENABLE_LIBRARIES`).
 - If ClickHouse is built without PDX support, DDL with `vector_similarity('pdx', ...)` fails with `PDX support is not compiled`.
 - `pdx` accepts three or four index arguments: `('pdx', <distance_function>, <dimensions>[, <n_probe>])`; `pdx_bond` accepts exactly three. There are no quantization or HNSW-specific parameters, and the setting `hnsw_candidate_list_size_for_search` does not affect PDX searches.
-- Supported distance functions: `L2Distance`, `cosineDistance`.
+- Supported distance functions: `L2Distance`, `cosineDistance`. At most 16384 dimensions.
 
 ## Source layout {#source-layout}
 
-- Algorithm implementation: `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.h`
-- cwida/PDX wrapper: `src/Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.{h,cpp}` (the `auto` kernels, build, query preparation), `PdxIndexWrapperScalar.cpp` (the `scalar` kernels), `PdxIndexWrapperImpl.inc` (the search path shared by the two), `PdxPrunerCache.{h,cpp}`, `PdxStreams.{h,cpp}`; shadow headers of the scalar unit in `contrib/pdx-cmake/scalar/`
-- Integration logic: `src/Storages/MergeTree/MergeTreeIndexVectorSimilarity.{h,cpp}`
+- `pdx_bond` core: `src/Storages/MergeTree/VectorSimilarity/PdxBondIndex.{h,cpp}`
+- cwida/PDX wrapper: `src/Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.{h,cpp}` (the `auto` kernels, build, query preparation, the thread pool executor), `PdxIndexWrapperScalar.cpp` (the `scalar` kernels), `PdxIndexWrapperImpl.inc` (the search path shared by the two), `PdxPrunerCache.{h,cpp}` (the shared rotation matrices and their fingerprint), `PdxStreams.{h,cpp}` (the `std::iostream` adapters); shadow headers of the scalar unit in `contrib/pdx-cmake/scalar/`
+- Integration logic: `src/Storages/MergeTree/MergeTreeIndexVectorSimilarity.{h,cpp}`, the shared bound and the row pre-filter in `src/Storages/MergeTree/MergeTreeDataSelectExecutor.cpp` and `VectorSearchUtils.h`
+- Settings: `src/Core/Settings.cpp`, `src/Core/SettingsEnums.{h,cpp}` (`VectorSearchPdxKernels`); events and metrics: `src/Common/ProfileEvents.cpp`, `src/Common/CurrentMetrics.cpp`
 - Build wiring:
-  - `contrib/pdx-cmake/CMakeLists.txt`
+  - `contrib/pdx-cmake/CMakeLists.txt`, `contrib/superkmeans-cmake/CMakeLists.txt` (and `stubs/`), `contrib/eigen-cmake/CMakeLists.txt`, `contrib/numkong-cmake/CMakeLists.txt`
   - `contrib/CMakeLists.txt`
   - `src/configure_config.cmake`
   - `src/Common/config.h.in`
-  - `src/CMakeLists.txt`
-- Tests: `tests/queries/0_stateless/02354_vector_search_pdx_smoke.sh` (smoke, both methods), `05830_vector_search_pdx_ivf_accuracy.sh` (planted neighbours in IVF granules), `05831_vector_search_pdx_n_probe_monotonic.sh` (recall and `ProfileEvents` against `n_probe`), `05832_vector_search_pdx_multi_granule_parts.sh` (several parts and granules, merge), `05833_vector_search_pdx_detach_attach.sql` (granules re-read from disk), `05834_vector_search_pdx_bond_vs_pdx.sh` (both methods on the same data, DDL validation), `05835_vector_search_pdx_shared_bound.sh` (the shared pruning bound), `05836_vector_search_pdx_prefilter_pk.sh` (the pre-filter by primary key ranges), `05837_vector_search_pdx_kernels.sh` (the `auto` / `scalar` kernel variants), `tests/performance/vector_search_pdx.xml`
+  - `src/CMakeLists.txt` (per-unit compile flags)
+- Tests: see [Tests](#tests); CI stress job `ci/jobs/vector_search_stress_tests.py`; performance test `tests/performance/vector_search_pdx.xml`

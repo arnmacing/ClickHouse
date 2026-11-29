@@ -130,7 +130,7 @@ We recommend changing the index granularity only for advanced users who understa
 
 Vector similarity indexes are generic in the sense that they can accommodate different approximate search method.
 The actually used method is specified by parameter `<type>`.
-As of now, the only available method is HNSW ([academic paper](https://arxiv.org/abs/1603.09320)), a popular and state-of-the-art technique for approximate vector search based on hierarchical proximity graphs.
+The available methods are HNSW ([academic paper](https://arxiv.org/abs/1603.09320)), a popular and state-of-the-art technique for approximate vector search based on hierarchical proximity graphs, and the two PDX methods `pdx` and `pdx_bond` ([academic paper](https://arxiv.org/abs/2503.04422)) described [below](#vector-similarity-index-pdx-methods).
 If HNSW is used as type, users may optionally specify further HNSW-specific parameters:
 
 ```sql
@@ -151,6 +151,44 @@ These HNSW-specific parameters are available:
 
 The default values of all HNSW-specific parameters work reasonably well in the majority of use cases.
 We therefore do not recommend customizing the HNSW-specific parameters.
+
+#### Methods `pdx` and `pdx_bond` {#vector-similarity-index-pdx-methods}
+
+The PDX methods store the vectors of every index granule in the dimension-major PDX layout and search them with a
+pruned scan (PDXearch): the distance of a vector is computed dimension by dimension and the vector is discarded as soon
+as its partial distance exceeds the k-th best distance found so far. They are available when ClickHouse is built with
+`ENABLE_PDX` (`USE_PDX` in `system.build_options`).
+
+```sql
+CREATE TABLE table
+(
+    [...],
+    vectors Array([Float64|Float32|BFloat16]),
+    INDEX index_name vectors TYPE vector_similarity('pdx', <distance_function>, <dimensions>[, <n_probe>]) [GRANULARITY N]
+)
+ENGINE = MergeTree
+ORDER BY [...]
+```
+
+- `pdx` is an IVF index per granule (the library [cwida/PDX](https://github.com/cwida/PDX)): granules with at least 2048
+  vectors are partitioned by k-means into about one cluster per 256 vectors, a search probes the `n_probe` clusters
+  nearest to the reference vector and prunes inside them with ADSampling, a probabilistic test that is almost lossless
+  (a recall of about 0.999 when every cluster is probed). Smaller granules are scanned exactly. The optional fourth
+  argument `<n_probe>` is the default number of probed clusters; the setting `vector_search_pdx_n_probe` overrides it
+  per query, and without both 5% of the clusters of a granule are probed.
+- `pdx_bond` (`vector_similarity('pdx_bond', <distance_function>, <dimensions>)`) keeps every granule flat and prunes
+  exactly with the PDX-BOND dimension ordering; it is slower than `pdx` on large granules but its results equal the
+  exact search.
+
+Both methods support the distance functions `L2Distance` and `cosineDistance` and no quantization. The index granule
+is the unit of the search, so `GRANULARITY` controls the size of the k-means problem (`GRANULARITY` x `index_granularity`
+rows per granule; for example `GRANULARITY 16` at the default `index_granularity` gives granules of 131072 vectors and
+512 clusters). The indexes take about the uncompressed size of the vector column on disk and in the vector similarity
+index cache. Further settings of the PDX methods: `vector_search_pdx_shared_pruning_bound` (the granules and parts of a
+query share the k-th best distance found so far, default on), `vector_search_pdx_prefilter_by_primary_key` (the index
+is also used for the parts of which the primary key kept only some marks, default on) and `vector_search_pdx_kernels`
+(`auto` or `scalar` distance kernels, for experiments). The setting `hnsw_candidate_list_size_for_search` has no effect
+on the PDX methods. See the [developer guide](/development/vector-search-pdx-integration) for the details.
 
 Further restrictions apply:
 - Vector similarity indexes can only be build on columns of type [Array(Float32)](/reference/data-types/array), [Array(Float64)](/reference/data-types/array), or [Array(BFloat16)](/reference/data-types/array). Arrays of nullable and low-cardinality floats such as `Array(Nullable(Float32))` and `Array(LowCardinality(Float32))` are not allowed.

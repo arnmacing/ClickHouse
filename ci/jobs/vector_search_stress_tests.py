@@ -53,7 +53,8 @@ OTHER_SETTINGS = "other_settings"
 LIMIT_N = "limit"
 TRUTH_SET_FILES = "truth_set_files"
 TRUTH_SET_QUERY_SOURCE = "truth_set_query_source"
-INDEX_TYPE = "index_type"  # 'hnsw' (default) or 'pdx'
+INDEX_TYPE = "index_type"  # 'hnsw' (default), 'pdx' or 'pdx_bond'
+N_PROBE = "n_probe"  # 'pdx' only: clusters probed per granule (DDL argument and search setting), None = automatic
 QUANTIZATION = "quantization"
 HNSW_M = "hnsw_M"
 HNSW_EF_CONSTRUCTION = "hnsw_ef_construction"
@@ -310,6 +311,29 @@ test_params_laion_5b_1m = {
     TRUTH_SET_COUNT: 1000,  # Quick test! 10000 or 1000 is a good value
     RECALL_K: 100,
     NEW_TRUTH_SET_FILE: "laion_1m_10k",
+    MERGE_TREE_SETTINGS: None,
+    OTHER_SETTINGS: None,
+    CONCURRENCY_TEST: True,
+    USE_RAW_BYTES_FOR_QUERY_VECTOR: False,
+}
+
+# The same run on the pdx method of the vector similarity index (IVF granules of cwida/PDX): no HNSW parameters,
+# 16 of the clusters of every granule probed (the fourth argument of the index and the search setting).
+test_params_laion_5b_1m_pdx = {
+    LIMIT_N: 1000000,
+    TRUTH_SET_FILES: None,
+    INDEX_TYPE: "pdx",
+    N_PROBE: 16,
+    QUANTIZATION: None,
+    HNSW_M: None,
+    HNSW_EF_CONSTRUCTION: None,
+    HNSW_EF_SEARCH: None,
+    VECTOR_SEARCH_INDEX_FETCH_MULTIPLIER: None,
+    TRUTH_SET_QUERY_SOURCE: TRUTH_SET_QUERY_SOURCE_ID,
+    GENERATE_TRUTH_SET: True,
+    TRUTH_SET_COUNT: 1000,
+    RECALL_K: 100,
+    NEW_TRUTH_SET_FILE: "laion_1m_10k_pdx",
     MERGE_TREE_SETTINGS: None,
     OTHER_SETTINGS: None,
     CONCURRENCY_TEST: True,
@@ -579,6 +603,12 @@ class RunTest:
         query = f"SELECT {self._id_column}, distance FROM {self._table} ORDER BY {self._distance_metric}( {self._vector_column}, {query_source} ) AS distance LIMIT {self._k}"
         if self._search_method == SEARCH_METHOD_QUANTIZED_CODEC:
             query += f" SETTINGS vector_search_use_quantized_codes = 1, vector_search_index_fetch_multiplier = {variant}"
+        elif self._search_method == SEARCH_METHOD_INDEX:
+            index_type = self._test_params.get(INDEX_TYPE, "hnsw")
+            if index_type == "pdx" and self._test_params.get(N_PROBE) is not None:
+                query += f" SETTINGS vector_search_pdx_n_probe = {self._test_params[N_PROBE]}"
+            elif index_type == "hnsw" and self._test_params.get(HNSW_EF_SEARCH) is not None:
+                query += f" SETTINGS hnsw_candidate_list_size_for_search = {self._test_params[HNSW_EF_SEARCH]}"
         return query
 
     def load_data(self):
@@ -676,10 +706,16 @@ class RunTest:
 
         index_type = self._test_params.get(INDEX_TYPE, "hnsw")
         if index_type == "pdx":
-            # PDX accepts no quantization/HNSW parameters
-            add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('pdx','{self._distance_metric}', {self._dimension})"
-        else:
+            # The PDX methods accept no quantization/HNSW parameters; 'pdx' takes an optional default n_probe
+            n_probe = self._test_params.get(N_PROBE)
+            n_probe_argument = "" if n_probe is None else f", {n_probe}"
+            add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('pdx','{self._distance_metric}', {self._dimension}{n_probe_argument})"
+        elif index_type == "pdx_bond":
+            add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('pdx_bond','{self._distance_metric}', {self._dimension})"
+        elif index_type == "hnsw":
             add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('hnsw','{self._distance_metric}', {self._dimension}, {quantization}, {hnsw_M}, {hnsw_ef_C})"
+        else:
+            raise ValueError(f"Unknown index_type {index_type!r}, expected 'hnsw', 'pdx' or 'pdx_bond'")
         self._chclient.query(add_index)
 
         logger("Materialzing the index")
@@ -1261,6 +1297,11 @@ TESTS_TO_RUN = [
         "Test using the laion dataset",
         dataset_laion_5b_mini_for_quick_test,
         test_params_laion_5b_1m,
+    ),
+    (
+        "Test using the laion dataset with the pdx vector similarity index",
+        dataset_laion_5b_mini_for_quick_test,
+        test_params_laion_5b_1m_pdx,
     ),
     (
         "Test using the laion dataset with the rabitq quantized codec",
