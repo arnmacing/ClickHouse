@@ -59,6 +59,16 @@
 #include <pdx/pruners/adsampling.hpp>
 #undef PDX
 
+namespace DB
+{
+/// Also declared by `PdxIndexWrapperImpl.inc`; repeated here for the style check, which looks per file.
+namespace ErrorCodes
+{
+    extern const int BAD_ARGUMENTS;
+    extern const int LOGICAL_ERROR;
+}
+}
+
 #define PDX_NS PDX_scalar
 #define PDX_WRAPPER_KERNEL_VARIANT PdxKernelVariant::Scalar
 #include <Storages/MergeTree/VectorSimilarity/PdxIndexWrapperImpl.inc>

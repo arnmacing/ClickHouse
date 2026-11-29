@@ -147,12 +147,14 @@ public:
         size_t num_vectors_,
         PdxPrunerCache::PrunerPtr shared_pruner_,
         std::shared_ptr<PDX_NS::ADSamplingPruner> pruner_,
+        std::unique_ptr<skmeans::ParallelExecutor> executor_,
         std::unique_ptr<PDX_NS::IPDXIndex> index_)
         : params(params_)
         , kind(kind_)
         , num_vectors(num_vectors_)
         , shared_pruner(std::move(shared_pruner_))
         , pruner(std::move(pruner_))
+        , executor(std::move(executor_))
         , index(std::move(index_))
     {
     }
@@ -291,6 +293,10 @@ private:
     /// in the unit of namespace `PDX`.
     const PdxPrunerCache::PrunerPtr shared_pruner;
     const std::shared_ptr<PDX_NS::ADSamplingPruner> pruner;
+    /// The executor the index was built with (`PdxThreadPoolExecutor`, only in granules built by this process), which
+    /// the index also asks for when it is saved, so it is destroyed after the index. nullptr in loaded granules: the
+    /// library owns a serial one then.
+    const std::unique_ptr<skmeans::ParallelExecutor> executor;
     const std::unique_ptr<PDX_NS::IPDXIndex> index;
 };
 
@@ -363,7 +369,7 @@ PdxGranuleIndexPtr loadCwidaGranuleIndexImpl(const PdxIndexParams & params, Read
             index->GetNumDimensions(), params.dimensions);
 
     return std::make_shared<PdxCwidaGranuleIndex>(
-        params, static_cast<PdxIndexKind>(kind_raw), num_vectors, std::move(shared_pruner), std::move(pruner), std::move(index));
+        params, static_cast<PdxIndexKind>(kind_raw), num_vectors, std::move(shared_pruner), std::move(pruner), /*executor=*/nullptr, std::move(index));
 }
 
 }

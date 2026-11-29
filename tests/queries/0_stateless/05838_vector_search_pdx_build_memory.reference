@@ -1,0 +1,18 @@
+pdx L2Distance: parts and rows after the INSERT under the memory limit
+1	32768
+pdx L2Distance: ids of the index search equal the exact scan
+1
+pdx L2Distance: the loaded granule weighs about the uncompressed index in the cache
+1
+pdx cosineDistance: parts and rows after the INSERT under the memory limit
+1	32768
+pdx cosineDistance: ids of the index search equal the exact scan
+1
+pdx cosineDistance: the loaded granule weighs about the uncompressed index in the cache
+1
+pdx_bond L2Distance: parts and rows after the INSERT under the memory limit
+1	32768
+pdx_bond L2Distance: ids of the index search equal the exact scan
+1
+pdx_bond L2Distance: the loaded granule weighs about the uncompressed index in the cache
+1
