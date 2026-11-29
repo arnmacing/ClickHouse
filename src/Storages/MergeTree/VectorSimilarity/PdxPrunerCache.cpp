@@ -11,8 +11,10 @@
 
 #include <cmath>
 #include <exception>
+#include <random>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace CurrentMetrics
 {
@@ -31,6 +33,26 @@ namespace ErrorCodes
 namespace
 {
 
+/// A copy of `PDX::GenerateRotationMatrix` (pdx/common.hpp, with `fix_signs = false`): a dense d x d matrix of a seeded
+/// Gaussian stream, orthogonalized by a Householder QR. The function of the library is an inline function that every
+/// unit including the library instantiates, among them the kernel units compiled with `-ffp-contract=fast`
+/// (src/CMakeLists.txt), and the linker keeps one of these copies for the whole binary, depending on the link order. It
+/// must not be a contracted one: a fused multiply-add changes the rejection decisions of the Gaussian sampler and thus
+/// the whole matrix (the fingerprint of the granules would reject every existing index). This copy exists in this unit
+/// only, compiled with the global `-ffp-contract=off`, so the stream is the same in every build. The QR of Eigen stays
+/// shared; contraction changes it at the ulp level only, within the tolerance of the fingerprint.
+void generateRotationMatrix(UInt32 num_dimensions, UInt32 seed, float * out)
+{
+    std::mt19937 gen(seed);
+    Eigen::Map<PDX::eigen_matrix_t> rotation(out, num_dimensions, num_dimensions);
+    std::normal_distribution<float> normal_dist;
+    for (size_t i = 0; i < num_dimensions; ++i)
+        for (size_t j = 0; j < num_dimensions; ++j)
+            rotation(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = normal_dist(gen);
+    const Eigen::HouseholderQR<Eigen::MatrixXf> qr(rotation);
+    rotation = qr.householderQ() * Eigen::MatrixXf::Identity(num_dimensions, num_dimensions);
+}
+
 /// Generates the pruner (and its rotation matrix) of `key`. The library allocates the matrix with its default
 /// allocator (`allocator = nullptr`): the pruner is shared by the whole process, so it must not be charged to the
 /// memory tracker of the query or merge that happens to create it. The blocker also covers the temporaries of the QR.
@@ -44,7 +66,11 @@ PdxPrunerCache::PrunerPtr createPruner(const PdxPrunerCache::Key & key)
     MemoryTrackerBlockerInThread blocker;
     try
     {
-        auto pruner = std::make_shared<PDX::ADSamplingPruner>(key.dimensions, static_cast<int32_t>(key.seed), /*allocator=*/nullptr);
+        /// The pruner copies the matrix (constructor with an external matrix); the constructor from a seed would call
+        /// the inline generator of the library, see `generateRotationMatrix`.
+        std::vector<float> matrix(static_cast<size_t>(key.dimensions) * key.dimensions);
+        generateRotationMatrix(key.dimensions, key.seed, matrix.data());
+        auto pruner = std::make_shared<PDX::ADSamplingPruner>(key.dimensions, matrix.data(), key.dimensions, /*allocator=*/nullptr);
         CurrentMetrics::add(CurrentMetrics::VectorSimilarityIndexPdxPrunerCacheBytes, pruner->GetAllocatedSizeInBytes());
         return pruner;
     }
@@ -139,6 +165,12 @@ PdxRotationFingerprint PdxPrunerCache::fingerprint(const PDX::ADSamplingPruner &
         result[i] = matrix(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(column));
     }
     return result;
+}
+
+PdxRotationMatrixView PdxPrunerCache::rotationMatrix(const PDX::ADSamplingPruner & pruner)
+{
+    const auto matrix = pruner.GetMatrix();
+    return {.data = matrix.data(), .rows = static_cast<UInt32>(matrix.rows()), .dimensions = static_cast<UInt32>(matrix.cols())};
 }
 
 bool PdxPrunerCache::fingerprintMatches(const PDX::ADSamplingPruner & pruner, const PdxRotationFingerprint & expected, float tolerance)

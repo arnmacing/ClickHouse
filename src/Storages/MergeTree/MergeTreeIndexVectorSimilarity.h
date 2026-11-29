@@ -7,6 +7,7 @@
 #include <Storages/MergeTree/MergeTreeIndices.h>
 #include <Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.h>
 #include <Common/Logger.h>
+#include <atomic>
 #include <optional>
 #include <vector>
 
@@ -113,6 +114,9 @@ struct MergeTreeIndexGranuleVectorSimilarity final : public IMergeTreeIndexGranu
     const PdxIndexParams pdx_params;
     USearchIndexWithSerializationPtr hnsw_index;
     PdxGranuleIndexPtr pdx_index;
+    /// The warning about a query that asks for other `pdx` kernels than the granule was loaded with (setting
+    /// `vector_search_pdx_kernels`) is logged once per granule; the granule is shared by the queries through the cache.
+    mutable std::atomic<bool> pdx_kernel_variant_mismatch_logged{false};
 
     LoggerPtr logger = getLogger("VectorSimilarityIndex");
 
@@ -195,6 +199,8 @@ private:
     const UInt32 pdx_n_probe;
     /// Setting `vector_search_pdx_prefilter_by_primary_key`.
     const bool pdx_prefilter_by_primary_key;
+    /// Setting `vector_search_pdx_kernels`: the kernels the query expects the `pdx` granules to be searched with.
+    const PdxKernelVariant pdx_kernels;
     /// The reference vector transformed for the PDX methods, prepared once per query in the constructor (the condition
     /// is shared between the granules and stays const). Empty if the index does not apply to the query.
     std::optional<PdxPreparedQuery> pdx_query;

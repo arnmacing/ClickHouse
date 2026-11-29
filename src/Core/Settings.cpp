@@ -10428,6 +10428,18 @@ inside the granule), so the index returns the nearest neighbours among the rows 
 setting off, and always for method `hnsw`, such a part is read without the vector index.
 )", 0, \
         {"26.11", true, true, "New setting for the pre-filter by primary key ranges of the PDX vector similarity indexes."}) \
+    DECLARE(VectorSearchPdxKernels, vector_search_pdx_kernels, VectorSearchPdxKernels::AUTO, R"(
+Which distance kernels of the cwida/PDX library the granules of a vector similarity index with method `pdx` are searched
+with. A research switch that separates the effect of SIMD from the effect of pruning on one binary. Possible values:
+- 'auto' - the kernels of the build: NEON on AArch64, AVX2 on x86-64-v3 and auto-vectorized loops.
+- 'scalar' - the scalar kernels of the library compiled without auto-vectorization.
+The variant is chosen when a granule is loaded into the vector similarity index cache, so it applies to the granules the
+query loads itself; a cached granule keeps the variant it was loaded with and the query reports the mismatch in the
+ProfileEvent `PDXSearchKernelVariantMismatch`. Run `SYSTEM DROP VECTOR SIMILARITY INDEX CACHE` before switching.
+Indexes are always built with the 'auto' kernels; the results of both variants are identical up to floating point
+rounding. The setting is ignored by the methods `hnsw` and `pdx_bond`.
+)", 0, \
+        {"26.11", "auto", "auto", "New setting for the distance kernels (auto-vectorized or scalar) of the `pdx` vector similarity index."}) \
     DECLARE(Bool, vector_search_with_rescoring, false, R"(
 If ClickHouse performs rescoring for queries that use the vector similarity index.
 Without rescoring, the vector similarity index returns the rows containing the best matches directly.

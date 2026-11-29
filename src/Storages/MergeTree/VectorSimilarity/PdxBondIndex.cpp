@@ -63,6 +63,7 @@ public:
     [[nodiscard]] UInt32 dimensions() const override { return params.dimensions; }
     [[nodiscard]] size_t numVectors() const override { return index.getNumVectors(); }
     [[nodiscard]] size_t memoryUsageBytes() const override { return index.getInMemorySizeInBytes(); }
+    [[nodiscard]] PdxKernelVariant kernelVariant() const override { return PdxKernelVariant::Auto; }
 
     void build(const float * embeddings, size_t rows)
     {

@@ -33,6 +33,17 @@ constexpr size_t PDX_ROTATION_FINGERPRINT_SIZE = 16;
 constexpr float PDX_ROTATION_FINGERPRINT_TOLERANCE = 1e-4f;
 using PdxRotationFingerprint = std::array<float, PDX_ROTATION_FINGERPRINT_SIZE>;
 
+/// The rotation matrix of a pruner as raw floats: row-major, `rows` x `dimensions`, owned by the pruner (which the
+/// cache never evicts). For the translation unit that holds the second instance of the library
+/// (`PdxIndexWrapperScalar.cpp`, namespace `PDX_scalar`): it cannot use a `PDX::ADSamplingPruner` and copies the matrix
+/// into a pruner of its own namespace through the constructor that takes an external matrix.
+struct PdxRotationMatrixView
+{
+    const float * data = nullptr;
+    UInt32 rows = 0;
+    UInt32 dimensions = 0;
+};
+
 /// Process-wide cache of the ADSampling pruners of the `pdx` method.
 ///
 /// A pruner owns the rotation matrix (dimensions x dimensions floats, 9.4 MiB for 1536 dimensions) generated from a
@@ -85,6 +96,8 @@ public:
     [[nodiscard]] size_t size() const;
 
     static PdxRotationFingerprint fingerprint(const PDX::ADSamplingPruner & pruner);
+
+    static PdxRotationMatrixView rotationMatrix(const PDX::ADSamplingPruner & pruner);
 
     /// Whether every element of the fingerprint of `pruner` is within `tolerance` of `expected`.
     static bool fingerprintMatches(

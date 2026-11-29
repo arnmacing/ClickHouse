@@ -421,11 +421,28 @@ if (ARCH_AMD64 AND X86_ARCH_LEVEL VERSION_GREATER_EQUAL 3)
     set_source_files_properties(Storages/StorageGenerateRandom.cpp PROPERTIES COMPILE_FLAGS "-march=x86-64-v2")
 endif()
 
+# The PDX distance kernels (the in-house `pdx_bond` core and the cwida/PDX library) rely on the compiler fusing `a * b + c`
+# into FMA in their hot loops. The project sets `-ffp-contract=off` globally (top-level CMakeLists.txt); like for
+# src/Functions/array/CMakeLists.txt, the per-file COMPILE_FLAGS come after the global flags and re-enable contraction for
+# the kernel translation units only. PdxPrunerCache.cpp deliberately stays without it: it generates the ADSampling
+# rotation matrix from a seeded Gaussian stream, and a fused multiply-add changes the rejection decisions of the stream,
+# i.e. the whole matrix (see the fingerprint in PdxPrunerCache.h).
+set_source_files_properties(Storages/MergeTree/VectorSimilarity/PdxBondIndex.cpp PROPERTIES COMPILE_FLAGS "-ffp-contract=fast")
 if (TARGET ch_contrib::pdx)
     # SuperKMeans (pulled in by cwida/PDX) asks for loop vectorization with `#pragma clang loop vectorize(enable)`. When the
     # optimizer declines (e.g. in debug builds), clang reports -Wpass-failed, which -Werror turns into an error. The remark
     # is not about this code, and the SYSTEM include does not silence backend diagnostics.
-    set_source_files_properties(Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.cpp PROPERTIES COMPILE_FLAGS "-Wno-pass-failed")
+    set_source_files_properties(Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.cpp PROPERTIES COMPILE_FLAGS "-Wno-pass-failed -ffp-contract=fast")
+    # The second instance of the cwida/PDX search path with scalar kernels (setting `vector_search_pdx_kernels = 'scalar'`,
+    # a research switch): the library is renamed into namespace `PDX_scalar` inside the file, its SIMD computers are
+    # shadowed by the scalar ones through the include directory (contrib/pdx-cmake/scalar, a plain -I so that it precedes
+    # the SYSTEM include of the submodule), and the auto-vectorizers are off, because the ISA cannot be lowered: on AArch64
+    # `__ARM_NEON` is always defined and on x86 the TU must stay at the baseline level of the binary (ODR, see q3). The
+    # loops the library marks with `#pragma clang loop vectorize(enable)` (`PDX_VECTORIZE_LOOP`, e.g. the horizontal
+    # distance) ignore -fno-vectorize, so the vector width of the loop vectorizer is forced to 1 as well; the pragma
+    # then fails, which -Wno-pass-failed silences. Eigen and SuperKMeans keep their explicit NEON intrinsics.
+    set_source_files_properties(Storages/MergeTree/VectorSimilarity/PdxIndexWrapperScalar.cpp PROPERTIES COMPILE_FLAGS
+        "-Wno-pass-failed -ffp-contract=fast -fno-vectorize -fno-slp-vectorize -mllvm -force-vector-width=1 -mllvm -force-vector-interleave=1 -I${PDX_SCALAR_SHADOW_INCLUDE_DIR}")
 endif()
 
 add_object_library(clickhouse_storages_mysql Storages/MySQL)

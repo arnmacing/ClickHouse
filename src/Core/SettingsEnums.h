@@ -529,6 +529,14 @@ enum class VectorSearchFilterStrategy : uint8_t
 
 DECLARE_SETTING_ENUM(VectorSearchFilterStrategy)
 
+enum class VectorSearchPdxKernels : uint8_t
+{
+    AUTO,
+    SCALAR,
+};
+
+DECLARE_SETTING_ENUM(VectorSearchPdxKernels)
+
 enum class GeoToH3ArgumentOrder : uint8_t
 {
     LAT_LON,

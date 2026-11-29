@@ -8,6 +8,7 @@
 #include <Columns/ColumnsNumber.h>
 #include <Common/BitHelpers.h>
 #include <Common/CurrentThread.h>
+#include <Common/ThreadStatus.h>
 #include <Common/setThreadName.h>
 #include <Common/formatReadable.h>
 #include <Common/getNumberOfCPUCoresToUse.h>
@@ -18,6 +19,7 @@
 #include <Core/Field.h>
 #include <Core/ServerSettings.h>
 #include <Core/Settings.h>
+#include <Core/SettingsEnums.h>
 #include <DataTypes/DataTypeArray.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
@@ -32,6 +34,7 @@
 #include <mutex>
 #include <ranges>
 #include <string_view>
+#include <utility>
 
 #include <fmt/ranges.h>
 
@@ -54,6 +57,7 @@ namespace ProfileEvents
     extern const Event VectorSearchSharedBoundTightenings;
     extern const Event VectorSearchSharedBoundSeededGranules;
     extern const Event VectorSearchCandidatesReturned;
+    extern const Event PDXSearchKernelVariantMismatch;
 }
 
 namespace DB
@@ -66,6 +70,7 @@ namespace Setting
     extern const SettingsUInt64 max_limit_for_vector_search_queries;
     extern const SettingsUInt64 vector_search_pdx_n_probe;
     extern const SettingsBool vector_search_pdx_prefilter_by_primary_key;
+    extern const SettingsVectorSearchPdxKernels vector_search_pdx_kernels;
     extern const SettingsBool vector_search_with_rescoring;
 }
 
@@ -103,6 +108,36 @@ bool isPdxMethod(VectorSimilarityMethod method)
 {
     return method == VectorSimilarityMethod::PDX || method == VectorSimilarityMethod::PDX_BOND;
 }
+
+PdxKernelVariant toPdxKernelVariant(VectorSearchPdxKernels kernels)
+{
+    switch (kernels)
+    {
+        case VectorSearchPdxKernels::AUTO:
+            return PdxKernelVariant::Auto;
+        case VectorSearchPdxKernels::SCALAR:
+            return PdxKernelVariant::Scalar;
+    }
+    std::unreachable();
+}
+
+#if USE_PDX
+/// The `pdx` kernels a granule is loaded with: the setting `vector_search_pdx_kernels` of the query that loads it
+/// (granules are loaded into the vector similarity index cache by the index analysis of a query), `Auto` without a
+/// query context (e.g. a tool that reads the index outside a query).
+PdxKernelVariant pdxKernelVariantOfCurrentQuery()
+{
+    if (!CurrentThread::isInitialized())
+        return PdxKernelVariant::Auto;
+    const ThreadGroupPtr group = CurrentThread::getGroup();
+    if (!group)
+        return PdxKernelVariant::Auto;
+    const ContextPtr query_context = group->query_context.lock();
+    if (!query_context)
+        return PdxKernelVariant::Auto;
+    return toPdxKernelVariant(query_context->getSettingsRef()[Setting::vector_search_pdx_kernels]);
+}
+#endif
 
 /// Maps from user-facing name to internal name
 const std::unordered_map<String, unum::usearch::metric_kind_t> distanceFunctionToMetricKind = {
@@ -431,13 +466,14 @@ void MergeTreeIndexGranuleVectorSimilarity::deserializeBinary(ReadBuffer & istr,
                 ErrorCodes::INCORRECT_DATA,
                 "Vector similarity index granule has {} dimensions but the index definition has {}. Please drop the index and create it again.",
                 dimensions, pdx_params.dimensions);
-        pdx_index = loadPdxGranuleIndex(method, pdx_params, istr);
+        pdx_index = loadPdxGranuleIndex(method, pdx_params, istr, pdxKernelVariantOfCurrentQuery());
         LOG_TRACE(
             logger,
-            "Loaded vector similarity index (method={}, dimensions={}, vectors={})",
+            "Loaded vector similarity index (method={}, dimensions={}, vectors={}, kernels={})",
             methodToString(method),
             pdx_index->dimensions(),
-            pdx_index->numVectors());
+            pdx_index->numVectors(),
+            toString(pdx_index->kernelVariant()));
 #else
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "PDX support is not compiled");
 #endif
@@ -802,6 +838,7 @@ MergeTreeIndexConditionVectorSimilarity::MergeTreeIndexConditionVectorSimilarity
     , is_rescoring(context->getSettingsRef()[Setting::vector_search_with_rescoring])
     , pdx_n_probe(static_cast<UInt32>(std::min<UInt64>(context->getSettingsRef()[Setting::vector_search_pdx_n_probe], std::numeric_limits<UInt32>::max())))
     , pdx_prefilter_by_primary_key(context->getSettingsRef()[Setting::vector_search_pdx_prefilter_by_primary_key])
+    , pdx_kernels(toPdxKernelVariant(context->getSettingsRef()[Setting::vector_search_pdx_kernels]))
 {
     static constexpr auto MIN_INDEX_FETCH_MULTIPLIER = 1.0f;
     static constexpr auto MAX_INDEX_FETCH_MULTIPLIER = 1000.0f;
@@ -959,6 +996,23 @@ NearestNeighbours MergeTreeIndexConditionVectorSimilarity::calculateApproximateN
 
         if (context.shared_bound && context.shared_bound->k != limit)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The shared pruning bound was created for {} neighbours but the index is asked for {}", context.shared_bound->k, limit);
+
+        /// The kernels are chosen when the granule is loaded into the cache (setting `vector_search_pdx_kernels` of
+        /// that query); a cached granule keeps them. The granule is searched with its own kernels, the mismatch is only
+        /// reported: the results are the same up to rounding, only the timing differs.
+        if (method == VectorSimilarityMethod::PDX && granule->pdx_index->kernelVariant() != pdx_kernels)
+        {
+            ProfileEvents::increment(ProfileEvents::PDXSearchKernelVariantMismatch);
+            if (!granule->pdx_kernel_variant_mismatch_logged.exchange(true))
+                LOG_WARNING(
+                    granule->logger,
+                    "A granule of the vector similarity index {} was loaded with the {} pdx kernels but the query asks for the {} ones "
+                    "(setting vector_search_pdx_kernels); the cached granule is searched with its own kernels. "
+                    "Run SYSTEM DROP VECTOR SIMILARITY INDEX CACHE to reload the granules with the requested kernels.",
+                    backQuote(granule->index_name),
+                    toString(granule->pdx_index->kernelVariant()),
+                    toString(pdx_kernels));
+        }
 
         PdxSearchRequest request{
             .query = *pdx_query,

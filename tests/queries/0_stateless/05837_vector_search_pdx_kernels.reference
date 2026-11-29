@@ -1,0 +1,24 @@
+exact scan: the planted near rows are the nearest, the mid rows follow
+1
+pdx L2Distance: mismatches of scalar and auto with the exact scan and with each other
+0
+pdx cosineDistance: mismatches of scalar and auto with the exact scan and with each other
+0
+pdx_bond L2Distance: mismatches of scalar and auto with the exact scan and with each other
+0
+profile events per query: granule searches, kernel variant mismatches
+pdx_bond_l2	auto_after_drop	2	0
+pdx_bond_l2	auto_on_scalar_cache	2	0
+pdx_bond_l2	scalar_after_drop	2	0
+pdx_bond_l2	scalar_cached	2	0
+pdx_bond_l2	scalar_on_auto_cache	2	0
+pdx_cos	auto_after_drop	2	0
+pdx_cos	auto_on_scalar_cache	2	2
+pdx_cos	scalar_after_drop	2	0
+pdx_cos	scalar_cached	2	0
+pdx_cos	scalar_on_auto_cache	2	2
+pdx_l2	auto_after_drop	2	0
+pdx_l2	auto_on_scalar_cache	2	2
+pdx_l2	scalar_after_drop	2	0
+pdx_l2	scalar_cached	2	0
+pdx_l2	scalar_on_auto_cache	2	2
