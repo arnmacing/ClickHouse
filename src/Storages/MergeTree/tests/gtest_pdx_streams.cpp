@@ -13,6 +13,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <vector>
 
 namespace DB::ErrorCodes
 {
@@ -202,6 +203,26 @@ TEST(PdxStreams, TwoPayloadsBackToBack)
     }
     EXPECT_EQ(in.count(), first.size() + second.size());
     EXPECT_TRUE(in.eof());
+}
+
+TEST(PdxStreams, PrefixIsReturnedFirst)
+{
+    const std::string payload = makePayload(2'000, 41);
+    ChunkedReadBuffer in(payload, 500);
+    std::vector<char> prefix(700);
+    in.readStrict(prefix.data(), prefix.size());
+
+    ReadBufferStreamBuf stream_buf(in, std::move(prefix));
+    std::istream stream(&stream_buf);
+    std::string read(1'500, '\0');
+    stream.read(read.data(), 300);
+    /// Nothing of the prefix is given back to the ReadBuffer.
+    stream_buf.commit();
+    EXPECT_EQ(in.count(), 700u);
+    stream.read(read.data() + 300, 1'200);
+    EXPECT_EQ(read, payload.substr(0, 1'500));
+    stream_buf.commit();
+    EXPECT_EQ(in.count(), 1'500u);
 }
 
 TEST(PdxStreams, PayloadEndsAtChunkBoundary)

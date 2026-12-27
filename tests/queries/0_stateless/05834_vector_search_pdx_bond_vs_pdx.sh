@@ -13,6 +13,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --allow_experimental_pdx_vector_similarity_index=1"
+
 use_pdx=$($CLICKHOUSE_CLIENT -q "SELECT toUInt8(any(value) IN ('1', 'ON', 'TRUE')) FROM system.build_options WHERE name='USE_PDX'")
 if [[ "$use_pdx" != "1" ]]; then
     # PDX is not compiled in. Emit the expected output so that the test passes on such builds.
@@ -73,7 +75,7 @@ $CLICKHOUSE_CLIENT -nmq "
     )
     ENGINE = MergeTree
     ORDER BY id
-    SETTINGS index_granularity = 1024;
+    SETTINGS index_granularity = 1024, index_granularity_bytes = '10Mi';
     CREATE TABLE tab_bond
     (
         id UInt64,
@@ -82,7 +84,7 @@ $CLICKHOUSE_CLIENT -nmq "
     )
     ENGINE = MergeTree
     ORDER BY id
-    SETTINGS index_granularity = 1024;
+    SETTINGS index_granularity = 1024, index_granularity_bytes = '10Mi';
 
     INSERT INTO tab_pdx
         SELECT
@@ -176,6 +178,6 @@ $CLICKHOUSE_CLIENT -nmq "
     CREATE TABLE tab_ddl (vec Array(Float32), INDEX idx vec TYPE vector_similarity('pdx', 'L2Distance', 32, 0)) ENGINE = MergeTree ORDER BY tuple(); -- { serverError INCORRECT_DATA }
 
     SELECT 'dimensions above the limit';
-    CREATE TABLE tab_ddl (vec Array(Float32), INDEX idx vec TYPE vector_similarity('pdx', 'L2Distance', 16385)) ENGINE = MergeTree ORDER BY tuple(); -- { serverError INCORRECT_DATA }
+    CREATE TABLE tab_ddl (vec Array(Float32), INDEX idx vec TYPE vector_similarity('pdx', 'L2Distance', 4097)) ENGINE = MergeTree ORDER BY tuple(); -- { serverError INCORRECT_DATA }
     CREATE TABLE tab_ddl (vec Array(Float32), INDEX idx vec TYPE vector_similarity('pdx_bond', 'L2Distance', 16385)) ENGINE = MergeTree ORDER BY tuple(); -- { serverError INCORRECT_DATA }
 "

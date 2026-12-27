@@ -2,6 +2,7 @@
     <settings>
         <max_threads>1</max_threads>
         <max_insert_threads>1</max_insert_threads>
+        <allow_experimental_pdx_vector_similarity_index>1</allow_experimental_pdx_vector_similarity_index>
     </settings>
 
     <!-- 200000 rows with GRANULARITY 8 at the default index_granularity 8192 give IVF granules of 65536 vectors

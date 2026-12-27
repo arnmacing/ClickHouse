@@ -23,6 +23,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --allow_experimental_pdx_vector_similarity_index=1"
+
 use_pdx=$($CLICKHOUSE_CLIENT -q "SELECT toUInt8(any(value) IN ('1', 'ON', 'TRUE')) FROM system.build_options WHERE name='USE_PDX'")
 if [[ "$use_pdx" != "1" ]]; then
     # PDX is not compiled in. Emit the expected output so that the test passes on such builds.
@@ -109,7 +111,7 @@ for method in pdx pdx_bond; do
             )
             ENGINE = MergeTree
             ORDER BY id
-            SETTINGS index_granularity = 8192, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+            SETTINGS index_granularity = 8192, index_granularity_bytes = '10Mi', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
             SYSTEM STOP MERGES ${table};
         "
         for part in 0 1 2 3; do

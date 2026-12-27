@@ -1,0 +1,12 @@
+pdx, cosineDistance, 1e18
+[1499,1500,1501]
+pdx, cosineDistance, 1e-30
+[1499,1500,1501]
+pdx, cosineDistance, 1e-41
+[1499,1500,1501]
+pdx_bond, cosineDistance, 1e18
+[1499,1500,1501]
+pdx_bond, cosineDistance, 1e-30
+[1499,1500,1501]
+pdx_bond, cosineDistance, 1e-41
+[1499,1500,1501]

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tags: no-fasttest, no-ordinary-database, no-parallel, use-pdx
+# Tags: no-fasttest, no-ordinary-database, no-parallel, no-random-settings, no-random-merge-tree-settings, use-pdx
+# no-random-settings, no-random-merge-tree-settings: the limits of the memory usage are tight
 # no-parallel: the weight of the loaded granule is read as a delta of the global metric
 # `VectorSimilarityIndexCacheBytes`; a concurrent test that loads or evicts granules would shift it.
 
@@ -22,6 +23,8 @@
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
+
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --allow_experimental_pdx_vector_similarity_index=1"
 
 use_pdx=$($CLICKHOUSE_CLIENT -q "SELECT toUInt8(any(value) IN ('1', 'ON', 'TRUE')) FROM system.build_options WHERE name='USE_PDX'")
 if [[ "$use_pdx" != "1" ]]; then
@@ -76,7 +79,7 @@ for spec in "pdx L2Distance" "pdx cosineDistance" "pdx_bond L2Distance"; do
         DROP TABLE IF EXISTS $table;
         CREATE TABLE $table (id UInt32, vec Array(Float32), INDEX idx vec TYPE vector_similarity('$method', '$metric', $DIMS) GRANULARITY 4)
         ENGINE = MergeTree ORDER BY id
-        SETTINGS index_granularity = 8192;
+        SETTINGS index_granularity = 8192, index_granularity_bytes = '10Mi';
     "
 
     echo "$method $metric: parts and rows after the INSERT under the memory limit"

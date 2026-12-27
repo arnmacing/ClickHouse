@@ -14,6 +14,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+CLICKHOUSE_CLIENT="$CLICKHOUSE_CLIENT --allow_experimental_pdx_vector_similarity_index=1"
+
 use_pdx=$($CLICKHOUSE_CLIENT -q "SELECT toUInt8(any(value) IN ('1', 'ON', 'TRUE')) FROM system.build_options WHERE name='USE_PDX'")
 if [[ "$use_pdx" != "1" ]]; then
     # PDX is not compiled in. Emit the expected output so that the test passes on such builds.
@@ -51,7 +53,7 @@ $CLICKHOUSE_CLIENT -nmq "
     )
     ENGINE = MergeTree
     ORDER BY id
-    SETTINGS index_granularity = 1024;
+    SETTINGS index_granularity = 1024, index_granularity_bytes = '10Mi';
 
     INSERT INTO tab_pdx_n_probe
         SELECT number, arrayMap(i -> toFloat32((sipHash64(number, i) % 1000000) / 1000000.), range(32))

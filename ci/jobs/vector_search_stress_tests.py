@@ -709,9 +709,9 @@ class RunTest:
             # The PDX methods accept no quantization/HNSW parameters; 'pdx' takes an optional default n_probe
             n_probe = self._test_params.get(N_PROBE)
             n_probe_argument = "" if n_probe is None else f", {n_probe}"
-            add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('pdx','{self._distance_metric}', {self._dimension}{n_probe_argument})"
+            add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('pdx','{self._distance_metric}', {self._dimension}{n_probe_argument}) SETTINGS allow_experimental_pdx_vector_similarity_index = 1"
         elif index_type == "pdx_bond":
-            add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('pdx_bond','{self._distance_metric}', {self._dimension})"
+            add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('pdx_bond','{self._distance_metric}', {self._dimension}) SETTINGS allow_experimental_pdx_vector_similarity_index = 1"
         elif index_type == "hnsw":
             add_index = f"ALTER TABLE {self._table} ADD INDEX vector_index {self._vector_column} TYPE vector_similarity('hnsw','{self._distance_metric}', {self._dimension}, {quantization}, {hnsw_M}, {hnsw_ef_C})"
         else:
