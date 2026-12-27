@@ -27,7 +27,7 @@ WriteBufferStreamBuf::int_type WriteBufferStreamBuf::overflow(int_type ch)
 }
 
 
-ReadBufferStreamBuf::ReadBufferStreamBuf(ReadBuffer & in_, std::vector<char> prefix_)
+ReadBufferStreamBuf::ReadBufferStreamBuf(ReadBuffer & in_, VectorWithMemoryTracking<char> prefix_)
     : in(in_)
     , prefix(std::move(prefix_))
     , reading_prefix(!prefix.empty())

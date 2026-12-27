@@ -131,7 +131,7 @@ private:
 
 }
 
-PdxGranuleIndexPtr buildPdxBondGranuleIndex(const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows)
+PdxGranuleIndexPtr buildPdxBondGranuleIndex(const PdxIndexParams & params, VectorWithMemoryTracking<float> && embeddings, size_t rows)
 {
     if (rows == 0 || embeddings.size() != rows * params.dimensions)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot build a pdx_bond granule index from {} values for {} rows of {} dimensions",

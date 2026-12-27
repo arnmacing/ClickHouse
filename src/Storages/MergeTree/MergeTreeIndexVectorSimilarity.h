@@ -7,6 +7,7 @@
 #include <Storages/MergeTree/MergeTreeIndices.h>
 #include <Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.h>
 #include <Common/Logger.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <optional>
 #include <vector>
 
@@ -157,7 +158,7 @@ struct MergeTreeIndexAggregatorVectorSimilarity final : IMergeTreeIndexAggregato
     USearchIndexWithSerializationPtr hnsw_index;
     /// The PDX methods build the granule index from all its vectors at once in `getGranuleAndReset`, so the vectors are
     /// accumulated here (row-major, `pdx_rows` x `dimensions` floats).
-    std::vector<float> pdx_embeddings;
+    VectorWithMemoryTracking<float> pdx_embeddings;
     size_t pdx_rows = 0;
 };
 

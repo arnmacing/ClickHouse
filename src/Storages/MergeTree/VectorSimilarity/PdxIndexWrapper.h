@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <base/types.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Storages/MergeTree/VectorSearchUtils.h>
 
 #include <cstddef>
@@ -141,7 +142,7 @@ using PdxGranuleIndexPtr = std::shared_ptr<IPdxGranuleIndex>;
 #if USE_PDX
 
 /// Builds the index of a granule from `rows` row-major vectors of `params.dimensions` floats. The vectors are consumed.
-PdxGranuleIndexPtr buildPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows);
+PdxGranuleIndexPtr buildPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, VectorWithMemoryTracking<float> && embeddings, size_t rows);
 
 /// Reads the payload written by `IPdxGranuleIndex::serialize` and leaves `in` right after it. Malformed input throws.
 PdxGranuleIndexPtr loadPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, ReadBuffer & in);
@@ -149,7 +150,7 @@ PdxGranuleIndexPtr loadPdxGranuleIndex(VectorSimilarityMethod method, const PdxI
 PdxPreparedQuery preparePdxQuery(VectorSimilarityMethod method, const PdxIndexParams & params, const std::vector<float> & raw);
 
 /// The `pdx_bond` implementations of the factories above, in `PdxBondIndex.cpp`. The generic factories dispatch to them.
-PdxGranuleIndexPtr buildPdxBondGranuleIndex(const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows);
+PdxGranuleIndexPtr buildPdxBondGranuleIndex(const PdxIndexParams & params, VectorWithMemoryTracking<float> && embeddings, size_t rows);
 PdxGranuleIndexPtr loadPdxBondGranuleIndex(const PdxIndexParams & params, ReadBuffer & in);
 PdxPreparedQuery preparePdxBondQuery(const PdxIndexParams & params, const std::vector<float> & raw);
 

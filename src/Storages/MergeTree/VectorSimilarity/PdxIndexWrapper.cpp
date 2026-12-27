@@ -356,7 +356,7 @@ public:
     {
     }
 
-    std::vector<char> validate()
+    VectorWithMemoryTracking<char> validate()
     {
         readConfig();
         if (kind == PdxIndexKind::Flat)
@@ -478,7 +478,7 @@ private:
     const PdxIndexKind kind;
     const size_t num_vectors;
     ReadBuffer & in;
-    std::vector<char> head;
+    VectorWithMemoryTracking<char> head;
 };
 
 /// Checks that the clusters and the row id mapping are inverse to each other: the row ids become row numbers of the part,
@@ -540,7 +540,7 @@ PdxGranuleIndexPtr loadCwidaGranuleIndex(const PdxIndexParams & params, ReadBuff
             fmt::join(persisted_fingerprint, ", "), fmt::join(PdxPrunerCache::fingerprint(*pruner), ", "));
 
     const auto kind = static_cast<PdxIndexKind>(kind_raw);
-    std::vector<char> head = PdxStreamHeadValidator(params, kind, num_vectors, in).validate();
+    VectorWithMemoryTracking<char> head = PdxStreamHeadValidator(params, kind, num_vectors, in).validate();
 
     std::unique_ptr<PDX::IPDXIndex> index;
     {
@@ -660,7 +660,7 @@ PDX::PDXIndexConfig makeCwidaConfig(const PdxIndexParams & params, PdxIndexKind 
 /// into a second buffer before rotating into a third). The library then copies the vectors into its clusters, which
 /// bounds the peak of the build by about twice the raw granule plus the k-means working set.
 void preprocessEmbeddingsInPlace(
-    const PdxIndexParams & params, const PDX::ADSamplingPruner & pruner, skmeans::ParallelExecutor * executor, std::vector<float> & embeddings, size_t rows)
+    const PdxIndexParams & params, const PDX::ADSamplingPruner & pruner, skmeans::ParallelExecutor * executor, VectorWithMemoryTracking<float> & embeddings, size_t rows)
 {
     const size_t dimensions = params.dimensions;
 
@@ -676,7 +676,7 @@ void preprocessEmbeddingsInPlace(
     }
 
     const size_t block_rows = std::min(rows, PDX_PREPROCESS_BLOCK_ROWS);
-    std::vector<float> scratch(block_rows * dimensions);
+    VectorWithMemoryTracking<float> scratch(block_rows * dimensions);
     pdxCall(ErrorCodes::LOGICAL_ERROR, "PreprocessEmbeddings", [&]
     {
         for (size_t begin = 0; begin < rows; begin += block_rows)
@@ -689,7 +689,7 @@ void preprocessEmbeddingsInPlace(
     });
 }
 
-PdxGranuleIndexPtr buildCwidaGranuleIndex(const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows)
+PdxGranuleIndexPtr buildCwidaGranuleIndex(const PdxIndexParams & params, VectorWithMemoryTracking<float> && embeddings, size_t rows)
 {
     checkParams(params);
     if (rows == 0)
@@ -718,7 +718,7 @@ PdxGranuleIndexPtr buildCwidaGranuleIndex(const PdxIndexParams & params, std::ve
 
     /// The index holds its own copy of the vectors (the clusters): release the transformed input before the granule
     /// is created, and the capacity with it.
-    std::vector<float>().swap(embeddings);
+    VectorWithMemoryTracking<float>().swap(embeddings);
 
     return std::make_shared<PdxCwidaGranuleIndex>(params, kind, rows, pruner, std::move(executor), std::move(index));
 }
@@ -751,7 +751,7 @@ static void checkMagnitude(const PdxIndexParams & params, const float * vector, 
         throw Exception(error_code, "The magnitude of a vector is too large for the pdx vector similarity index with L2Distance, the maximum is {}", std::sqrt(PDX_MAX_SQUARED_NORM));
 }
 
-PdxGranuleIndexPtr buildPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows)
+PdxGranuleIndexPtr buildPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, VectorWithMemoryTracking<float> && embeddings, size_t rows)
 {
     if (embeddings.size() != rows * params.dimensions)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot build a pdx granule index from {} values for {} rows of {} dimensions", embeddings.size(), rows, params.dimensions);

@@ -1,10 +1,10 @@
 #pragma once
 
+#include <Common/VectorWithMemoryTracking.h>
 #include <IO/ReadBuffer.h>
 #include <IO/WriteBuffer.h>
 
 #include <streambuf>
-#include <vector>
 
 namespace DB
 {
@@ -41,7 +41,7 @@ private:
 class ReadBufferStreamBuf : public std::streambuf
 {
 public:
-    explicit ReadBufferStreamBuf(ReadBuffer & in_, std::vector<char> prefix_ = {});
+    explicit ReadBufferStreamBuf(ReadBuffer & in_, VectorWithMemoryTracking<char> prefix_ = {});
     ~ReadBufferStreamBuf() override;
 
     ReadBufferStreamBuf(const ReadBufferStreamBuf &) = delete;
@@ -59,7 +59,7 @@ private:
     void attachWindow();
 
     ReadBuffer & in;
-    std::vector<char> prefix;
+    VectorWithMemoryTracking<char> prefix;
     bool reading_prefix;
 };
 

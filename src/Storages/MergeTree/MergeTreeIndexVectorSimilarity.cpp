@@ -656,7 +656,7 @@ template <typename Column>
 void appendImplPDX(
     const ColumnArray * column_array,
     const ColumnArray::Offsets & column_array_offsets,
-    std::vector<float> & pdx_embeddings,
+    VectorWithMemoryTracking<float> & pdx_embeddings,
     size_t dimensions,
     size_t rows)
 {

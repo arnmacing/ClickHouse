@@ -31,6 +31,7 @@
 /// ClickHouse exception.
 
 #include <base/defines.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Storages/MergeTree/VectorSimilarity/PdxVectorNorm.h>
 
 #include <algorithm>
@@ -661,7 +662,7 @@ private:
     }
 
     /// Reads `count` floats, growing `values` only as far as there is data. Returns false if one of them is not finite.
-    static bool readFloats(const std::function<void(char *, size_t)> & read, std::vector<float> & values, size_t count)
+    static bool readFloats(const std::function<void(char *, size_t)> & read, DB::VectorWithMemoryTracking<float> & values, size_t count)
     {
         static constexpr size_t READ_STEP = 1 << 18;
         values.clear();
@@ -680,11 +681,11 @@ private:
     /// PDX layout: value of dimension `d` of vector `row` lives at
     /// block_data[(block * num_dimensions + d) * BLOCK_SIZE + lane], where
     /// block = row / BLOCK_SIZE and lane = row % BLOCK_SIZE. Padding lanes are zero.
-    std::vector<float> block_data;
+    DB::VectorWithMemoryTracking<float> block_data;
     /// Per-dimension means of the stored (possibly normalized) values, for PDX-BOND.
-    std::vector<float> means;
+    DB::VectorWithMemoryTracking<float> means;
     /// Per-block per-dimension means (block centroids), for the block visit order.
-    std::vector<float> block_means;
+    DB::VectorWithMemoryTracking<float> block_means;
 };
 
 }

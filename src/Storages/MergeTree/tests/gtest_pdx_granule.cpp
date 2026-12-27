@@ -41,7 +41,7 @@ TestGranule makeGranule(VectorSimilarityMethod method, size_t rows)
 {
     TestGranule granule{.method = method, .params = {.dimensions = DIMENSIONS}, .rows = rows, .payload = {}};
     pcg64_fast generator(rows);
-    std::vector<float> vectors(rows * DIMENSIONS);
+    VectorWithMemoryTracking<float> vectors(rows * DIMENSIONS);
     for (float & value : vectors)
         value = static_cast<float>(generator() % 1000);
 
@@ -139,7 +139,7 @@ TEST(PdxGranule, IdenticalVectors)
 {
     const PdxIndexParams params{.dimensions = 32};
     const size_t rows = 131072;
-    auto index = buildPdxGranuleIndex(VectorSimilarityMethod::PDX, params, std::vector<float>(rows * params.dimensions, 1.0f), rows);
+    auto index = buildPdxGranuleIndex(VectorSimilarityMethod::PDX, params, VectorWithMemoryTracking<float>(rows * params.dimensions, 1.0f), rows);
     PdxSearchStats stats;
     const auto query = preparePdxQuery(VectorSimilarityMethod::PDX, params, std::vector<float>(params.dimensions, 1.0f));
     const auto result = index->search({.query = query, .k = 10, .n_probe = 1000000}, stats);

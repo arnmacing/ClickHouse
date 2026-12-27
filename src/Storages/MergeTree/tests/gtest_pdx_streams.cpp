@@ -209,7 +209,7 @@ TEST(PdxStreams, PrefixIsReturnedFirst)
 {
     const std::string payload = makePayload(2'000, 41);
     ChunkedReadBuffer in(payload, 500);
-    std::vector<char> prefix(700);
+    DB::VectorWithMemoryTracking<char> prefix(700);
     in.readStrict(prefix.data(), prefix.size());
 
     ReadBufferStreamBuf stream_buf(in, std::move(prefix));
