@@ -156,7 +156,8 @@ We therefore do not recommend customizing the HNSW-specific parameters.
 
 The PDX methods store the vectors of every index granule in the dimension-major PDX layout and search them with a
 pruned scan (PDXearch): the distance of a vector is computed dimension by dimension and the vector is discarded as soon
-as its partial distance exceeds the k-th best distance found so far. They are available when ClickHouse is built with
+as its partial distance exceeds the k-th best distance found so far. They are experimental: creating such an index requires
+the setting `allow_experimental_pdx_vector_similarity_index = 1`. They are available when ClickHouse is built with
 `ENABLE_PDX` (`USE_PDX` in `system.build_options`).
 
 ```sql
@@ -185,9 +186,9 @@ is the unit of the search, so `GRANULARITY` controls the size of the k-means pro
 rows per granule; for example `GRANULARITY 16` at the default `index_granularity` gives granules of 131072 vectors and
 512 clusters). The indexes take about the uncompressed size of the vector column on disk and in the vector similarity
 index cache. Further settings of the PDX methods: `vector_search_pdx_shared_pruning_bound` (the granules and parts of a
-query share the k-th best distance found so far, default on), `vector_search_pdx_prefilter_by_primary_key` (the index
-is also used for the parts of which the primary key kept only some marks, default on) and `vector_search_pdx_kernels`
-(`auto` or `scalar` distance kernels, for experiments). The setting `hnsw_candidate_list_size_for_search` has no effect
+query share the k-th best distance found so far, default on; it can slightly lower the recall of `pdx`) and
+`vector_search_pdx_prefilter_by_primary_key` (the index is also used for the parts of which the primary key kept only some
+marks, default on). `pdx` supports up to 4096 dimensions, `pdx_bond` up to 16384. The setting `hnsw_candidate_list_size_for_search` has no effect
 on the PDX methods. See the [developer guide](/development/vector-search-pdx-integration) for the details.
 
 Further restrictions apply:
