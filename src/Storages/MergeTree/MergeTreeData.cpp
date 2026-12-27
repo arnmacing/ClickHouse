@@ -284,6 +284,7 @@ namespace Setting
     extern const SettingsBool allow_drop_detached;
     extern const SettingsBool enable_full_text_index;
     extern const SettingsBool allow_non_metadata_alters;
+    extern const SettingsBool allow_experimental_pdx_vector_similarity_index;
     extern const SettingsBool allow_suspicious_indexes;
     extern const SettingsBool allow_minmax_index_for_json;
     extern const SettingsBool alter_move_to_space_execute_async;
@@ -638,6 +639,16 @@ void MergeTreeData::checkVectorSimilarityIndexIsAllowed(const MergingParams & me
             "Vector similarity indexes are not supported for {}MergeTree, because SELECT ... FINAL may return wrong results with them. "
             "Set MergeTree setting 'allow_vector_similarity_index_in_specialized_merge_tree' = 1 to create them anyway",
             merging_params.getModeName());
+}
+
+void MergeTreeData::checkExperimentalVectorSimilarityIndexIsAllowed([[maybe_unused]] const IndexDescription & index, [[maybe_unused]] const Settings & settings)
+{
+#if USE_USEARCH
+    if (isExperimentalVectorSimilarityIndex(index) && !settings[Setting::allow_experimental_pdx_vector_similarity_index])
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The methods 'pdx' and 'pdx_bond' of the vector similarity index are experimental. "
+            "Set setting 'allow_experimental_pdx_vector_similarity_index' = 1 to create index {}", backQuote(index.name));
+#endif
 }
 
 namespace
@@ -7366,8 +7377,14 @@ void MergeTreeData::checkAlterEligibility(const AlterCommands & commands, Contex
     if (!is_secondary_replay)
     {
         for (const auto & index_name : commands.getAddedIndexNames(old_metadata.secondary_indices))
-            if (new_metadata.secondary_indices.getByName(index_name).type == "vector_similarity")
+        {
+            const auto & index = new_metadata.secondary_indices.getByName(index_name);
+            if (index.type == "vector_similarity")
+            {
                 checkVectorSimilarityIndexIsAllowed(merging_params, *alter_effective_settings);
+                checkExperimentalVectorSimilarityIndexIsAllowed(index, local_context->getSettingsRef());
+            }
+        }
     }
     checkTTLExpressions(new_metadata, old_metadata);
     if (!is_secondary_replay)

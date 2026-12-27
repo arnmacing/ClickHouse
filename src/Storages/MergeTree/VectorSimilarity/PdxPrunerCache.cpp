@@ -5,12 +5,16 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/MemoryTrackerBlockerInThread.h>
+#include <Common/PODArray.h>
 #include <Common/SipHash.h>
+#include <Core/ServerSettings.h>
+#include <Interpreters/Context.h>
+
+#include <pcg_random.hpp>
 
 #include <pdx/pruners/adsampling.hpp>
 
 #include <cmath>
-#include <exception>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -19,10 +23,16 @@
 namespace CurrentMetrics
 {
     extern const Metric VectorSimilarityIndexPdxPrunerCacheBytes;
+    extern const Metric VectorSimilarityIndexPdxPrunerCacheCells;
 }
 
 namespace DB
 {
+
+namespace ServerSetting
+{
+    extern const ServerSettingsUInt64 vector_similarity_index_pdx_rotation_cache_size;
+}
 
 namespace ErrorCodes
 {
@@ -33,46 +43,44 @@ namespace ErrorCodes
 namespace
 {
 
-/// A copy of `PDX::GenerateRotationMatrix` (pdx/common.hpp, with `fix_signs = false`): a dense d x d matrix of a seeded
-/// Gaussian stream, orthogonalized by a Householder QR. The function of the library is an inline function that every
-/// unit including the library instantiates, among them the kernel units compiled with `-ffp-contract=fast`
-/// (src/CMakeLists.txt), and the linker keeps one of these copies for the whole binary, depending on the link order. It
-/// must not be a contracted one: a fused multiply-add changes the rejection decisions of the Gaussian sampler and thus
-/// the whole matrix (the fingerprint of the granules would reject every existing index). This copy exists in this unit
-/// only, compiled with the global `-ffp-contract=off`, so the stream is the same in every build. The QR of Eigen stays
-/// shared; contraction changes it at the ulp level only, within the tolerance of the fingerprint.
-void generateRotationMatrix(UInt32 num_dimensions, UInt32 seed, float * out)
+/// A dense d x d matrix of a seeded Gaussian stream, orthogonalized by a Householder QR, like `PDX::GenerateRotationMatrix`.
+/// That function is inline and also instantiated by units compiled with `-ffp-contract=fast`, so which copy the linker keeps
+/// is not defined, while the stream must be the same in every build (see the fingerprint).
+PODArray<float> generateRotationMatrix(UInt32 num_dimensions, UInt32 seed)
 {
-    std::mt19937 gen(seed);
-    Eigen::Map<PDX::eigen_matrix_t> rotation(out, num_dimensions, num_dimensions);
-    std::normal_distribution<float> normal_dist;
-    for (size_t i = 0; i < num_dimensions; ++i)
-        for (size_t j = 0; j < num_dimensions; ++j)
-            rotation(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = normal_dist(gen);
-    const Eigen::HouseholderQR<Eigen::MatrixXf> qr(rotation);
-    rotation = qr.householderQ() * Eigen::MatrixXf::Identity(num_dimensions, num_dimensions);
+    const size_t num_values = static_cast<size_t>(num_dimensions) * num_dimensions;
+
+    /// Unlike `std::vector`, `PODArray` respects the memory limit of the query.
+    PODArray<float> gaussian(num_values);
+    Eigen::Map<Eigen::MatrixXf> gaussian_matrix(gaussian.data(), num_dimensions, num_dimensions);
+    pcg64_fast generator(seed);
+    std::normal_distribution<float> normal_distribution;
+    for (Eigen::Index row = 0; row < gaussian_matrix.rows(); ++row)
+        for (Eigen::Index column = 0; column < gaussian_matrix.cols(); ++column)
+            gaussian_matrix(row, column) = normal_distribution(generator);
+    const Eigen::HouseholderQR<Eigen::Ref<Eigen::MatrixXf>> qr(gaussian_matrix);
+
+    PODArray<float> rotation(num_values);
+    Eigen::Map<PDX::eigen_matrix_t> rotation_matrix(rotation.data(), num_dimensions, num_dimensions);
+    rotation_matrix.setIdentity();
+    rotation_matrix.applyOnTheLeft(qr.householderQ());
+    return rotation;
 }
 
-/// Generates the pruner (and its rotation matrix) of `key`. The library allocates the matrix with its default
-/// allocator (`allocator = nullptr`): the pruner is shared by the whole process, so it must not be charged to the
-/// memory tracker of the query or merge that happens to create it. The blocker also covers the temporaries of the QR.
 PdxPrunerCache::PrunerPtr createPruner(const PdxPrunerCache::Key & key)
 {
-    if (key.dimensions == 0 || key.dimensions > PDX_MAX_DIMENSIONS)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The pdx index supports dimensions from 1 up to {}, got {}", PDX_MAX_DIMENSIONS, key.dimensions);
+    if (key.dimensions == 0 || key.dimensions > PDX_MAX_ROTATION_DIMENSIONS)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The pdx index supports dimensions from 1 up to {}, got {}", PDX_MAX_ROTATION_DIMENSIONS, key.dimensions);
     if (key.kind != PdxRotationKind::DenseSeeded)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported rotation kind {} of the pdx index", static_cast<UInt64>(key.kind));
 
+    const PODArray<float> matrix = generateRotationMatrix(key.dimensions, key.seed);
+
+    /// The pruner outlives the query or merge that creates it.
     MemoryTrackerBlockerInThread blocker;
     try
     {
-        /// The pruner copies the matrix (constructor with an external matrix); the constructor from a seed would call
-        /// the inline generator of the library, see `generateRotationMatrix`.
-        std::vector<float> matrix(static_cast<size_t>(key.dimensions) * key.dimensions);
-        generateRotationMatrix(key.dimensions, key.seed, matrix.data());
-        auto pruner = std::make_shared<PDX::ADSamplingPruner>(key.dimensions, matrix.data(), key.dimensions, /*allocator=*/nullptr);
-        CurrentMetrics::add(CurrentMetrics::VectorSimilarityIndexPdxPrunerCacheBytes, pruner->GetAllocatedSizeInBytes());
-        return pruner;
+        return std::make_shared<PDX::ADSamplingPruner>(key.dimensions, matrix.data(), key.dimensions, /*allocator=*/nullptr);
     }
     catch (const std::invalid_argument & e)
     {
@@ -80,6 +88,17 @@ PdxPrunerCache::PrunerPtr createPruner(const PdxPrunerCache::Key & key)
     }
 }
 
+size_t getMaxCacheSize()
+{
+    const ContextPtr context = Context::getGlobalContextInstance();
+    return (context ? context->getServerSettings() : ServerSettings())[ServerSetting::vector_similarity_index_pdx_rotation_cache_size];
+}
+
+}
+
+PdxPrunerCache::PdxPrunerCache(size_t max_size_in_bytes)
+    : cache(CurrentMetrics::VectorSimilarityIndexPdxPrunerCacheBytes, CurrentMetrics::VectorSimilarityIndexPdxPrunerCacheCells, max_size_in_bytes)
+{
 }
 
 size_t PdxPrunerCache::KeyHash::operator()(const Key & key) const
@@ -93,61 +112,24 @@ size_t PdxPrunerCache::KeyHash::operator()(const Key & key) const
 
 PdxPrunerCache & PdxPrunerCache::instance()
 {
-    static PdxPrunerCache cache;
-    return cache;
+    static PdxPrunerCache instance(getMaxCacheSize());
+    return instance;
 }
 
 PdxPrunerCache::PrunerPtr PdxPrunerCache::getOrCreate(const Key & key)
 {
-    std::promise<PrunerPtr> promise;
-    std::shared_future<PrunerPtr> future;
-    bool is_creator = false;
-
+    const auto entry = cache.getOrSet(key, [&]
     {
-        std::lock_guard lock(mutex);
-        auto it = entries.find(key);
-        if (it == entries.end())
-        {
-            future = promise.get_future().share();
-            entries.emplace(key, future);
-            is_creator = true;
-        }
-        else
-        {
-            future = it->second;
-        }
-    }
-
-    if (is_creator)
-    {
-        try
-        {
-            promise.set_value(createPruner(key));
-        }
-        catch (...)
-        {
-            {
-                /// Only the creator removes its entry, so it is still ours.
-                std::lock_guard lock(mutex);
-                entries.erase(key);
-            }
-            promise.set_exception(std::current_exception());
-        }
-    }
-
-    /// Rethrows the exception of the generation to the creator and to every waiter.
-    return future.get();
-}
-
-void PdxPrunerCache::prewarm(const Key & key)
-{
-    getOrCreate(key);
+        auto pruner = createPruner(key);
+        const size_t size_in_bytes = pruner->GetAllocatedSizeInBytes();
+        return std::make_shared<Entry>(std::move(pruner), size_in_bytes);
+    }).first;
+    return entry->pruner;
 }
 
 size_t PdxPrunerCache::size() const
 {
-    std::lock_guard lock(mutex);
-    return entries.size();
+    return cache.count();
 }
 
 PdxRotationFingerprint PdxPrunerCache::fingerprint(const PDX::ADSamplingPruner & pruner)
@@ -165,12 +147,6 @@ PdxRotationFingerprint PdxPrunerCache::fingerprint(const PDX::ADSamplingPruner &
         result[i] = matrix(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(column));
     }
     return result;
-}
-
-PdxRotationMatrixView PdxPrunerCache::rotationMatrix(const PDX::ADSamplingPruner & pruner)
-{
-    const auto matrix = pruner.GetMatrix();
-    return {.data = matrix.data(), .rows = static_cast<UInt32>(matrix.rows()), .dimensions = static_cast<UInt32>(matrix.cols())};
 }
 
 bool PdxPrunerCache::fingerprintMatches(const PDX::ADSamplingPruner & pruner, const PdxRotationFingerprint & expected, float tolerance)

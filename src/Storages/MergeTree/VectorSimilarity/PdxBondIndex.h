@@ -31,14 +31,17 @@
 /// ClickHouse exception.
 
 #include <base/defines.h>
+#include <Storages/MergeTree/VectorSimilarity/PdxVectorNorm.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -53,6 +56,7 @@ inline constexpr size_t PDX_MAX_DIMS = 16384;
 /// holding the resulting distances are recycled through the entire block processing
 /// without intermediate LOAD/STORE instructions." (PDX paper, Section 6.2)
 inline constexpr size_t BLOCK_SIZE = 64;
+static_assert(BLOCK_SIZE == std::numeric_limits<uint64_t>::digits, "The lanes of a block are stored in a 64-bit mask");
 
 /// Granularity of PDX-BOND dimension zones. Zones are consecutive runs of dimensions
 /// which are ranked per query by the distance-to-means criterion; keeping dimensions
@@ -133,16 +137,7 @@ public:
         {
             const float * vector = embeddings + row * dims;
 
-            float norm_inv = 1.0f;
-            if (config.distance_metric == DistanceMetric::COSINE)
-            {
-                float sq_norm = 0.0f;
-                for (size_t dim = 0; dim < dims; ++dim)
-                    sq_norm += vector[dim] * vector[dim];
-                const float norm = std::sqrt(sq_norm);
-                if (norm > 0.0f)
-                    norm_inv = 1.0f / norm;
-            }
+            const double inverse_norm = config.distance_metric == DistanceMetric::COSINE ? DB::getPdxInverseNorm(vector, dims) : 1.0;
 
             const size_t block = row / BLOCK_SIZE;
             const size_t lane = row % BLOCK_SIZE;
@@ -150,7 +145,7 @@ public:
 
             for (size_t dim = 0; dim < dims; ++dim)
             {
-                const float value = vector[dim] * norm_inv;
+                const float value = static_cast<float>(static_cast<double>(vector[dim]) * inverse_norm);
                 block_base[dim * BLOCK_SIZE + lane] = value;
                 mean_accumulators[dim] += static_cast<double>(value);
                 block_mean_accumulators[block * dims + dim] += static_cast<double>(value);
@@ -197,7 +192,7 @@ public:
         /// processing the most promising clusters first to the flat block collection of
         /// a granule.
         for (size_t block : blockVisitOrder(context))
-            searchBlock(block, blockCount(block), /*initial_positions=*/nullptr, knn, context);
+            searchBlock(block, blockCount(block), /*passing_lanes=*/std::nullopt, knn, context);
 
         if (stats)
             *stats = context.stats;
@@ -219,21 +214,18 @@ public:
 
         SearchContext context = prepareSearch(query);
 
-        /// Group passing rows by block. passing_row_ids is not required to be sorted.
-        std::vector<std::vector<uint32_t>> positions_per_block(numBlocks());
+        /// The passing lanes of every block as a bit mask.
+        std::vector<uint64_t> passing_lanes(numBlocks());
         for (size_t row : passing_row_ids)
         {
-            if (row >= num_embeddings)
-                continue;
-            positions_per_block[row / BLOCK_SIZE].push_back(static_cast<uint32_t>(row % BLOCK_SIZE));
+            if (row < num_embeddings)
+                passing_lanes[row / BLOCK_SIZE] |= uint64_t{1} << (row % BLOCK_SIZE);
         }
 
         for (size_t block : blockVisitOrder(context))
         {
-            if (positions_per_block[block].empty())
-                continue;
-            std::sort(positions_per_block[block].begin(), positions_per_block[block].end());
-            searchBlock(block, blockCount(block), &positions_per_block[block], knn, context);
+            if (passing_lanes[block] != 0)
+                searchBlock(block, blockCount(block), passing_lanes[block], knn, context);
         }
 
         if (stats)
@@ -297,33 +289,36 @@ public:
         }
 
         readValue(read, count);
-        if (count > std::numeric_limits<uint32_t>::max())
+        if (count == 0 || count > std::numeric_limits<uint32_t>::max())
         {
             error = "invalid number of vectors in PDX index: " + std::to_string(count);
             return false;
         }
 
         num_embeddings = count;
-        means.resize(config.num_dimensions);
-        block_means.resize(numBlocks() * config.num_dimensions);
+        /// The block means are 1/64 of the vectors, so memory for the vectors is only allocated after a proportional amount
+        /// of data was read. The means are sort keys of the search and must not contain NaN.
+        if (!readFloats(read, means, config.num_dimensions) || !readFloats(read, block_means, numBlocks() * config.num_dimensions))
+        {
+            error = "non-finite mean in PDX index";
+            return false;
+        }
         block_data.resize(numBlocks() * config.num_dimensions * BLOCK_SIZE);
-        read(reinterpret_cast<char *>(means.data()), means.size() * sizeof(float));
-        read(reinterpret_cast<char *>(block_means.data()), block_means.size() * sizeof(float));
         read(reinterpret_cast<char *>(block_data.data()), block_data.size() * sizeof(float));
         return true;
     }
 
-    uint32_t getNumDimensions() const
+    [[nodiscard]] uint32_t getNumDimensions() const
     {
         return config.num_dimensions;
     }
 
-    size_t getNumVectors() const
+    [[nodiscard]] size_t getNumVectors() const
     {
         return num_embeddings;
     }
 
-    size_t getInMemorySizeInBytes() const
+    [[nodiscard]] size_t getInMemorySizeInBytes() const
     {
         return sizeof(*this)
             + block_data.size() * sizeof(float)
@@ -349,19 +344,19 @@ private:
         SearchStats stats;
     };
 
-    size_t numBlocks() const
+    [[nodiscard]] size_t numBlocks() const
     {
         return (num_embeddings + BLOCK_SIZE - 1) / BLOCK_SIZE;
     }
 
     /// Number of real (non-padding) lanes in a block.
-    size_t blockCount(size_t block) const
+    [[nodiscard]] size_t blockCount(size_t block) const
     {
         const size_t begin = block * BLOCK_SIZE;
         return std::min(BLOCK_SIZE, num_embeddings - begin);
     }
 
-    SearchContext prepareSearch(const float * query) const
+    [[nodiscard]] SearchContext prepareSearch(const float * query) const
     {
         const size_t dims = config.num_dimensions;
 
@@ -370,16 +365,9 @@ private:
 
         if (config.distance_metric == DistanceMetric::COSINE)
         {
-            float sq_norm = 0.0f;
-            for (float value : context.query)
-                sq_norm += value * value;
-            const float norm = std::sqrt(sq_norm);
-            if (norm > 0.0f)
-            {
-                const float norm_inv = 1.0f / norm;
-                for (float & value : context.query)
-                    value *= norm_inv;
-            }
+            const double inverse_norm = DB::getPdxInverseNorm(query, dims);
+            for (float & value : context.query)
+                value = static_cast<float>(static_cast<double>(value) * inverse_norm);
         }
 
         /// PDX-BOND: rank dimension zones by how far the query is from the per-dimension
@@ -412,7 +400,7 @@ private:
     }
 
     /// Blocks sorted by ascending distance from the query to the block centroid.
-    std::vector<size_t> blockVisitOrder(const SearchContext & context) const
+    [[nodiscard]] std::vector<size_t> blockVisitOrder(const SearchContext & context) const
     {
         const size_t dims = config.num_dimensions;
         const size_t num_blocks = numBlocks();
@@ -483,13 +471,13 @@ private:
         }
     }
 
-    /// PDXearch over one block. `initial_positions == nullptr` starts in the dense
+    /// PDXearch over one block. Without `passing_lanes` it starts in the dense
     /// (WARMUP) phase over all lanes; otherwise the block starts directly in the
     /// sparse (PRUNE) phase restricted to the given lanes.
     void searchBlock(
         size_t block,
         size_t block_count,
-        const std::vector<uint32_t> * initial_positions,
+        std::optional<uint64_t> passing_lanes,
         size_t knn,
         SearchContext & context) const
     {
@@ -504,10 +492,10 @@ private:
         uint32_t positions[BLOCK_SIZE];
         size_t positions_count = 0;
         bool sparse = false;
-        if (initial_positions)
+        if (passing_lanes)
         {
-            for (uint32_t lane : *initial_positions)
-                positions[positions_count++] = lane;
+            for (uint64_t lanes = *passing_lanes; lanes != 0; lanes &= lanes - 1)
+                positions[positions_count++] = static_cast<uint32_t>(std::countr_zero(lanes));
             sparse = true;
         }
 
@@ -670,6 +658,21 @@ private:
     static void readValue(const std::function<void(char *, size_t)> & read, T & value)
     {
         read(reinterpret_cast<char *>(&value), sizeof(T));
+    }
+
+    /// Reads `count` floats, growing `values` only as far as there is data. Returns false if one of them is not finite.
+    static bool readFloats(const std::function<void(char *, size_t)> & read, std::vector<float> & values, size_t count)
+    {
+        static constexpr size_t READ_STEP = 1 << 18;
+        values.clear();
+        while (values.size() < count)
+        {
+            const size_t begin = values.size();
+            const size_t step = std::min(READ_STEP, count - begin);
+            values.resize(begin + step);
+            read(reinterpret_cast<char *>(values.data() + begin), step * sizeof(float));
+        }
+        return std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); });
     }
 
     PDXIndexConfig config;

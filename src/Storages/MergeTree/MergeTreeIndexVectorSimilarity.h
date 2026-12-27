@@ -7,7 +7,6 @@
 #include <Storages/MergeTree/MergeTreeIndices.h>
 #include <Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.h>
 #include <Common/Logger.h>
-#include <atomic>
 #include <optional>
 #include <vector>
 
@@ -114,15 +113,17 @@ struct MergeTreeIndexGranuleVectorSimilarity final : public IMergeTreeIndexGranu
     const PdxIndexParams pdx_params;
     USearchIndexWithSerializationPtr hnsw_index;
     PdxGranuleIndexPtr pdx_index;
-    /// The warning about a query that asks for other `pdx` kernels than the granule was loaded with (setting
-    /// `vector_search_pdx_kernels`) is logged once per granule; the granule is shared by the queries through the cache.
-    mutable std::atomic<bool> pdx_kernel_variant_mismatch_logged{false};
 
     LoggerPtr logger = getLogger("VectorSimilarityIndex");
 
 private:
+    /// The version of the persistence format. Increment whenever you change the format.
     /// Version 1: HNSW only, no method tag. Version 2: the intermediate format of the PDX prototype (rejected).
-    /// Version 3: `UInt64 version, UInt8 method, UInt64 dimensions, payload of the method`.
+    /// Version 3: `UInt64 version, UInt8 method, UInt64 dimensions, payload of the method`, written for the PDX methods.
+    /// Note: USearch prefixes the serialized data with its own version header. We can't rely on that because 1. the index in ClickHouse
+    /// is (at least in theory) agnostic of specific vector search libraries, and 2. additional data (e.g. the number of dimensions)
+    /// outside USearch exists which we should version separately.
+    static constexpr UInt64 FILE_FORMAT_VERSION_HNSW = 1;
     static constexpr UInt64 FILE_FORMAT_VERSION = 3;
 };
 
@@ -176,7 +177,7 @@ public:
 
     [[nodiscard]] bool alwaysUnknownOrTrue() const override;
     [[nodiscard]] bool mayBeTrueOnGranule(MergeTreeIndexGranulePtr granule, const UpdatePartialDisjunctionResultFn & update_partial_disjunction_result_fn) const override;
-    [[nodiscard]] NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule, const VectorSearchGranuleContext & context = {}) const override;
+    [[nodiscard]] NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr granule, const VectorSearchGranuleContext & context) const override;
     [[nodiscard]] size_t getVectorSearchSharedBoundLimit() const override;
     [[nodiscard]] bool supportsVectorSearchRowPrefilter() const override;
     [[nodiscard]] std::string getDescription() const override { return ""; }
@@ -199,8 +200,6 @@ private:
     const UInt32 pdx_n_probe;
     /// Setting `vector_search_pdx_prefilter_by_primary_key`.
     const bool pdx_prefilter_by_primary_key;
-    /// Setting `vector_search_pdx_kernels`: the kernels the query expects the `pdx` granules to be searched with.
-    const PdxKernelVariant pdx_kernels;
     /// The reference vector transformed for the PDX methods, prepared once per query in the constructor (the condition
     /// is shared between the granules and stays const). Empty if the index does not apply to the query.
     std::optional<PdxPreparedQuery> pdx_query;

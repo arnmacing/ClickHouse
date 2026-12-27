@@ -1221,6 +1221,7 @@ public:
     static void checkLossyCodecOnLowCardinality(const ColumnsDescription & columns);
 
     static void checkVectorSimilarityIndexIsAllowed(const MergingParams & merging_params, const MergeTreeSettings & settings);
+    static void checkExperimentalVectorSimilarityIndexIsAllowed(const IndexDescription & index, const Settings & settings);
 
     /// Throw exception if command is some kind of DROP command (drop column, drop index, etc) or rename command
     /// and we have unfinished mutation which need this column to finish.

@@ -7,7 +7,6 @@
 
 #include <cstddef>
 #include <memory>
-#include <string_view>
 #include <vector>
 
 /// Type-erased interface of the PDX granule indexes of the vector similarity index (`MergeTreeIndexVectorSimilarity`).
@@ -48,32 +47,17 @@ enum class PdxRotationKind : UInt8
     DenseSeeded = 0, /// dense d x d orthogonal matrix from a seeded Gaussian stream (QR). 1 is reserved for FhtKac.
 };
 
-/// Which distance kernels of cwida/PDX a granule of the `pdx` method is searched with (setting
-/// `vector_search_pdx_kernels`, chosen when the granule is loaded). `Auto`: the kernels of the build (NEON / AVX2 and
-/// auto-vectorized loops, translation unit `PdxIndexWrapper.cpp`, namespace `PDX`); `Scalar`: the scalar kernels of the
-/// library compiled without auto-vectorization (`PdxIndexWrapperScalar.cpp`, the same library renamed into namespace
-/// `PDX_scalar`). A research switch to separate the effect of SIMD from the effect of pruning on one binary. Indexes are
-/// always built with `Auto`; both variants read the same granule format.
-enum class PdxKernelVariant : UInt8
-{
-    Auto = 0,
-    Scalar = 1,
-};
-
-inline std::string_view toString(PdxKernelVariant variant)
-{
-    switch (variant)
-    {
-        case PdxKernelVariant::Auto:
-            return "auto";
-        case PdxKernelVariant::Scalar:
-            return "scalar";
-    }
-    return "unknown";
-}
-
 /// Both PDX cores reject larger vectors.
 inline constexpr UInt64 PDX_MAX_DIMENSIONS = 16384;
+
+/// The method `pdx` generates a dense rotation matrix: dimensions^2 floats of memory and O(dimensions^3) time
+/// (64 MiB and about 3 seconds for 4096 dimensions).
+inline constexpr UInt64 PDX_MAX_ROTATION_DIMENSIONS = 4096;
+
+inline constexpr UInt64 getMaxPdxDimensions(VectorSimilarityMethod method)
+{
+    return method == VectorSimilarityMethod::PDX ? PDX_MAX_ROTATION_DIMENSIONS : PDX_MAX_DIMENSIONS;
+}
 
 /// Parameters of a PDX granule index. They come from the index definition and are the same for every granule.
 struct PdxIndexParams
@@ -144,8 +128,6 @@ public:
     [[nodiscard]] virtual UInt32 dimensions() const = 0;
     [[nodiscard]] virtual size_t numVectors() const = 0;
     [[nodiscard]] virtual size_t memoryUsageBytes() const = 0;
-    /// The kernels the granule is searched with. Only the `pdx` method has a choice; `pdx_bond` reports `Auto`.
-    [[nodiscard]] virtual PdxKernelVariant kernelVariant() const = 0;
 
     /// Writes the method-specific payload of the granule (see `MergeTreeIndexGranuleVectorSimilarity::serializeBinary`
     /// for the common header). Not const: cwida/PDX compacts its clusters while saving.
@@ -161,9 +143,8 @@ using PdxGranuleIndexPtr = std::shared_ptr<IPdxGranuleIndex>;
 /// Builds the index of a granule from `rows` row-major vectors of `params.dimensions` floats. The vectors are consumed.
 PdxGranuleIndexPtr buildPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows);
 
-/// Reads the payload written by `IPdxGranuleIndex::serialize` and leaves `in` right after it. `kernels` selects the
-/// implementation of the `pdx` method the granule is searched with (ignored by `pdx_bond`).
-PdxGranuleIndexPtr loadPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, ReadBuffer & in, PdxKernelVariant kernels);
+/// Reads the payload written by `IPdxGranuleIndex::serialize` and leaves `in` right after it. Malformed input throws.
+PdxGranuleIndexPtr loadPdxGranuleIndex(VectorSimilarityMethod method, const PdxIndexParams & params, ReadBuffer & in);
 
 PdxPreparedQuery preparePdxQuery(VectorSimilarityMethod method, const PdxIndexParams & params, const std::vector<float> & raw);
 
@@ -171,11 +152,6 @@ PdxPreparedQuery preparePdxQuery(VectorSimilarityMethod method, const PdxIndexPa
 PdxGranuleIndexPtr buildPdxBondGranuleIndex(const PdxIndexParams & params, std::vector<float> && embeddings, size_t rows);
 PdxGranuleIndexPtr loadPdxBondGranuleIndex(const PdxIndexParams & params, ReadBuffer & in);
 PdxPreparedQuery preparePdxBondQuery(const PdxIndexParams & params, const std::vector<float> & raw);
-
-/// The `pdx` loader of the scalar kernel variant, in `PdxIndexWrapperScalar.cpp` (see `PdxKernelVariant`). The
-/// generic loader dispatches to it for `PdxKernelVariant::Scalar`. The build and the query preparation have no scalar
-/// variant: the query is rotated once per query by the shared pruner and is consumed by both variants alike.
-PdxGranuleIndexPtr loadCwidaGranuleIndexScalar(const PdxIndexParams & params, ReadBuffer & in);
 
 #endif
 

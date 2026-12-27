@@ -39,6 +39,8 @@ struct NearestNeighbours
 /// and `pdx_bond`): the k-th best distance seen so far, where k is the number of neighbours the condition asks every
 /// granule for (the `LIMIT` after `vector_search_index_fetch_multiplier`).
 ///
+/// Every row must be merged at most once.
+///
 /// Correctness: the bound is the k-th smallest distance of a subset of all vectors, so it is never below the k-th
 /// smallest distance of the whole query, and it never rises. A granule that discards the vectors above the bound keeps
 /// every vector of the global top-k, hence the union of the granule results still contains the global top-k and the
@@ -48,7 +50,7 @@ struct NearestNeighbours
 /// The units are those of `NearestNeighbours::distances` as the granule search returns them (squared L2 for
 /// `L2Distance`, the cosine distance for `cosineDistance`); a kernel that works in other units converts on injection.
 ///
-/// One object lives per index analysis (`MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipIndexes`) and is
+/// One object lives per index and index analysis (`MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipIndexes`) and is
 /// handed to the granule searches through `VectorSearchGranuleContext`; the condition objects and the cached granules
 /// stay stateless. The enable conditions are checked there, see the setting `vector_search_pdx_shared_pruning_bound`.
 struct VectorSearchPruningState
@@ -57,9 +59,6 @@ struct VectorSearchPruningState
 
     const size_t k;
     std::atomic<float> bound{std::numeric_limits<float>::infinity()};
-    /// For the `ProfileEvents`: how many merges lowered the bound, how many granule searches started with a finite one.
-    std::atomic<UInt64> tightenings{0};
-    std::atomic<UInt64> seeded_granules{0};
 
     [[nodiscard]] float load() const { return bound.load(std::memory_order_relaxed); }
 
@@ -95,7 +94,6 @@ struct VectorSearchPruningState
         if (!(new_bound < bound.load(std::memory_order_relaxed)))
             return false;
         bound.store(new_bound, std::memory_order_relaxed);
-        tightenings.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 

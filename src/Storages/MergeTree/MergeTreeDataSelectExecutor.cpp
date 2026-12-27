@@ -1535,7 +1535,7 @@ bool MergeTreeDataSelectExecutor::analyzeSinglePart(
                     params.mark_cache,
                     params.uncompressed_cache,
                     params.vector_similarity_index_cache,
-                    params.vector_search_pruning_state,
+                    params.vector_search_pruning_states[index_idx].get(),
                     params.use_skip_indexes_for_disjunctions,
                     partial_eval_results,
                     log);
@@ -1707,14 +1707,17 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
     ///   candidates of other parts from the shared top-k. (With the deleted mask applied such parts are read without
     ///   the index anyway, see `analyzeSinglePart`; consuming the bound there while not publishing is left for later,
     ///   the state is simply not created.)
+    /// One state per index: with two indexes on the same column the same rows would be merged twice, and the k-th smallest
+    /// distance of such a list is below the k-th distance of the query.
     /// Declared before the thread pool below, so that it outlives the jobs that read it.
-    VectorSearchPruningStatePtr vector_search_pruning_state;
+    std::vector<VectorSearchPruningStatePtr> vector_search_pruning_states(skip_indexes.useful_indices.size());
     if (settings[Setting::vector_search_pdx_shared_pruning_bound] && use_skip_indexes && !is_final_query
         && !(mutations_snapshot && mutations_snapshot->hasPatchParts()))
     {
         const bool has_lightweight_deletes = std::ranges::any_of(parts_with_ranges, [](const auto & part) { return part.data_part->hasLightweightDelete(); });
-        for (const auto & index_and_condition : skip_indexes.useful_indices)
+        for (size_t index_idx = 0; index_idx < skip_indexes.useful_indices.size(); ++index_idx)
         {
+            const auto & index_and_condition = skip_indexes.useful_indices[index_idx];
             if (!index_and_condition.index->isVectorSimilarityIndex() || has_lightweight_deletes)
                 continue;
             /// The factory of a vector similarity index ignores the predicate, so the unsubstituted condition is the one
@@ -1723,8 +1726,7 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
             const size_t shared_bound_limit = condition ? condition->getVectorSearchSharedBoundLimit() : 0;
             if (shared_bound_limit == 0)
                 continue;
-            vector_search_pruning_state = std::make_shared<VectorSearchPruningState>(shared_bound_limit);
-            break;
+            vector_search_pruning_states[index_idx] = std::make_shared<VectorSearchPruningState>(shared_bound_limit);
         }
     }
 
@@ -1771,7 +1773,7 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
             .mark_cache = mark_cache.get(),
             .uncompressed_cache = uncompressed_cache.get(),
             .vector_similarity_index_cache = vector_similarity_index_cache.get(),
-            .vector_search_pruning_state = vector_search_pruning_state.get(),
+            .vector_search_pruning_states = vector_search_pruning_states,
         };
         const size_t num_indexes = skip_indexes.useful_indices.size();
 
@@ -3568,20 +3570,24 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
     };
 
     /// Adds the rows a vector similarity index granule returned to the result ranges and the read hints. The rows are
-    /// offsets inside the index granule `index_mark`; the mark range of every row is clamped to `clamp` when given.
-    auto add_vector_search_results = [&](size_t index_mark, NearestNeighbours && vector_search_results, const MarkRange * clamp)
+    /// offsets inside the index granule `index_mark`.
+    auto add_vector_search_results = [&](size_t index_mark, NearestNeighbours && vector_search_results)
     {
-        const MarkRange whole_part(0, marks_count);
-        const MarkRange & limit = clamp ? *clamp : whole_part;
+        const size_t granule_begin_mark = index_mark * skip_index_granularity;
+        const size_t granule_end_mark = std::min(marks_count, granule_begin_mark + skip_index_granularity);
+        const size_t granule_rows = index_granularity.getMarkStartingRow(granule_end_mark) - index_granularity.getMarkStartingRow(granule_begin_mark);
 
         /// We need to sort the result ranges ascendingly
         auto rows = vector_search_results.rows;
         std::sort(rows.begin(), rows.end());
+        if (!rows.empty() && rows.back() >= granule_rows)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Vector similarity index {} returned row {} of a granule with {} rows. Please drop the index and create it again.",
+                backQuote(index_helper->index.name), rows.back(), granule_rows);
 #ifndef NDEBUG
         /// Duplicates should in theory not be possible but better be safe than sorry ...
         const bool has_duplicates = std::adjacent_find(rows.begin(), rows.end()) != rows.end();
         if (has_duplicates)
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Usearch returned duplicate row numbers");
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Vector similarity index returned duplicate row numbers");
 #endif
         if (!vector_search_results.distances.has_value())
         {
@@ -3616,8 +3622,8 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
             size_t num_marks = index_granularity.countMarksForRows(index_mark * skip_index_granularity, row);
 
             MarkRange data_range(
-                std::max(limit.begin, (index_mark * skip_index_granularity) + num_marks),
-                std::min(limit.end, (index_mark * skip_index_granularity) + num_marks + 1));
+                granule_begin_mark + num_marks,
+                std::min(marks_count, granule_begin_mark + num_marks + 1));
 
             if (!res.empty() && data_range.end == res.back().end)
                 /// Vector search may return >1 hit within the same granule/mark. Don't add to the result twice.
@@ -3729,6 +3735,7 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
                 const size_t granule_rows = index_granularity.getMarkStartingRow(granule_end_mark) - granule_begin_row;
 
                 std::vector<size_t> passing_row_ids;
+                passing_row_ids.reserve(granule_rows);
                 for (size_t j = i; j < ranges_size && ranges[j].begin < granule_end_mark; ++j)
                 {
                     const size_t begin_row = index_granularity.getMarkStartingRow(std::max(ranges[j].begin, granule_begin_mark)) - granule_begin_row;
@@ -3746,7 +3753,7 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
                 VectorSearchGranuleContext granule_context{
                     .shared_bound = nullptr,
                     .passing_row_ids = whole_granule ? nullptr : &passing_row_ids};
-                add_vector_search_results(index_mark, condition->calculateApproximateNearestNeighbors(granule, granule_context), nullptr);
+                add_vector_search_results(index_mark, condition->calculateApproximateNearestNeighbors(granule, granule_context));
                 ++searched_granules;
                 searched_rows += passing_row_ids.size();
             }
@@ -3821,6 +3828,11 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
 
             for (size_t index_mark = index_range.begin; index_mark < index_range.end; ++index_mark)
             {
+                /// All marks of the part are kept here. A granule that covers several ranges is searched once, so that its rows
+                /// are not returned (and merged into the shared pruning bound) twice.
+                if (index_helper->isVectorSimilarityIndex() && i > 0 && index_mark < index_ranges[i - 1].end)
+                    continue;
+
                 if (index_mark != index_range.begin || !granule || last_index_mark != index_range.begin)
                 {
                     reader.read(index_mark, condition.get(), granule, /*readable_ranges=*/ nullptr);
@@ -3830,8 +3842,7 @@ std::pair<MarkRanges, RangesInDataPartReadHints> MergeTreeDataSelectExecutor::fi
                 {
                     add_vector_search_results(
                         index_mark,
-                        condition->calculateApproximateNearestNeighbors(granule, VectorSearchGranuleContext{.shared_bound = vector_search_pruning_state}),
-                        &ranges[i]);
+                        condition->calculateApproximateNearestNeighbors(granule, VectorSearchGranuleContext{.shared_bound = vector_search_pruning_state}));
                 }
                 else
                 {

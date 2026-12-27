@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace DB
 {
@@ -26,10 +27,15 @@ WriteBufferStreamBuf::int_type WriteBufferStreamBuf::overflow(int_type ch)
 }
 
 
-ReadBufferStreamBuf::ReadBufferStreamBuf(ReadBuffer & in_)
+ReadBufferStreamBuf::ReadBufferStreamBuf(ReadBuffer & in_, std::vector<char> prefix_)
     : in(in_)
+    , prefix(std::move(prefix_))
+    , reading_prefix(!prefix.empty())
 {
-    attachWindow();
+    if (reading_prefix)
+        setg(prefix.data(), prefix.data(), prefix.data() + prefix.size());
+    else
+        attachWindow();
 }
 
 ReadBufferStreamBuf::~ReadBufferStreamBuf()
@@ -48,7 +54,7 @@ void ReadBufferStreamBuf::commit()
 {
     /// The get area is detached (null) while `ReadBuffer::next` runs, so that a stale window is never committed
     /// if `next` throws.
-    if (gptr())
+    if (gptr() && !reading_prefix)
         in.position() = gptr();
 }
 
@@ -56,6 +62,14 @@ ReadBufferStreamBuf::int_type ReadBufferStreamBuf::underflow()
 {
     if (gptr() < egptr())
         return traits_type::to_int_type(*gptr());
+
+    if (reading_prefix)
+    {
+        reading_prefix = false;
+        attachWindow();
+        if (gptr() < egptr())
+            return traits_type::to_int_type(*gptr());
+    }
 
     /// Everything in the window is consumed; hand it back to the ReadBuffer (`next` requires no pending data).
     commit();

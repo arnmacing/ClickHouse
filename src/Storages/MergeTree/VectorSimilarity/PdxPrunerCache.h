@@ -4,17 +4,14 @@
 
 #if USE_PDX
 
-#include <base/defines.h>
 #include <base/types.h>
+#include <Common/CacheBase.h>
 #include <Storages/MergeTree/VectorSimilarity/PdxIndexWrapper.h>
 
 #include <array>
 #include <compare>
 #include <cstddef>
-#include <future>
 #include <memory>
-#include <mutex>
-#include <unordered_map>
 
 namespace PDX
 {
@@ -33,33 +30,12 @@ constexpr size_t PDX_ROTATION_FINGERPRINT_SIZE = 16;
 constexpr float PDX_ROTATION_FINGERPRINT_TOLERANCE = 1e-4f;
 using PdxRotationFingerprint = std::array<float, PDX_ROTATION_FINGERPRINT_SIZE>;
 
-/// The rotation matrix of a pruner as raw floats: row-major, `rows` x `dimensions`, owned by the pruner (which the
-/// cache never evicts). For the translation unit that holds the second instance of the library
-/// (`PdxIndexWrapperScalar.cpp`, namespace `PDX_scalar`): it cannot use a `PDX::ADSamplingPruner` and copies the matrix
-/// into a pruner of its own namespace through the constructor that takes an external matrix.
-struct PdxRotationMatrixView
-{
-    const float * data = nullptr;
-    UInt32 rows = 0;
-    UInt32 dimensions = 0;
-};
-
 /// Process-wide cache of the ADSampling pruners of the `pdx` method.
 ///
-/// A pruner owns the rotation matrix (dimensions x dimensions floats, 9.4 MiB for 1536 dimensions) generated from a
-/// seed by a Gaussian stream and a Householder QR, which takes from 0.1 s (1536 dimensions) to several seconds (4096).
-/// The matrix depends only on (dimensions, seed, kind), so one pruner per key is shared between all granules of all
-/// parts and tables and between the queries of the process. Entries are never evicted: the number of distinct keys is
-/// the number of distinct index definitions.
-///
-/// Concurrent requests for a missing key run the generation once: the first caller publishes a `std::shared_future`
-/// and the others wait on it. A failed generation (the stored exception is rethrown to every waiter) removes the entry,
-/// so a later call retries.
-///
-/// The pruner and its matrix are allocated by the default allocator of the library, outside the memory tracker of the
-/// query or the merge that created them (the pruner outlives both). The metric
-/// `VectorSimilarityIndexPdxPrunerCacheBytes` accounts for the matrices instead, and `IPdxGranuleIndex::memoryUsageBytes`
-/// does not include them.
+/// A pruner owns the rotation matrix (dimensions x dimensions floats) generated from a seed by a Gaussian stream and a
+/// Householder QR, which takes from 0.1 s (1536 dimensions) to about 3 s (4096). The matrix depends only on the key, so one
+/// pruner per key is shared between the granules and queries of the process. The size of the cache is limited by the server
+/// setting `vector_similarity_index_pdx_rotation_cache_size`; granules keep their pruner alive after an eviction.
 ///
 /// This translation unit must be compiled without `-ffp-contract=fast`: a fused multiply-add in the Gaussian sampler
 /// changes the rejection decisions of the stream and thus the whole matrix for large dimensions.
@@ -84,30 +60,34 @@ public:
 
     static PdxPrunerCache & instance();
 
-    /// Returns the pruner of `key`, generating it if the cache does not have it yet. Throws `BAD_ARGUMENTS` for keys
-    /// the `pdx` method does not support.
-    PrunerPtr getOrCreate(const Key & key);
+    explicit PdxPrunerCache(size_t max_size_in_bytes);
 
-    /// Generates the pruner of `key` if the cache does not have it yet, so that the index creation (`CREATE`, `ATTACH`)
-    /// pays the QR once instead of the first insert or query. Synchronous.
-    void prewarm(const Key & key);
+    /// Returns the pruner of `key`; concurrent requests for a missing key generate it once. The generation is charged to the
+    /// memory tracker of the caller. Throws `BAD_ARGUMENTS` for keys the `pdx` method does not support.
+    PrunerPtr getOrCreate(const Key & key);
 
     /// Number of pruners in the cache.
     [[nodiscard]] size_t size() const;
 
     static PdxRotationFingerprint fingerprint(const PDX::ADSamplingPruner & pruner);
 
-    static PdxRotationMatrixView rotationMatrix(const PDX::ADSamplingPruner & pruner);
-
     /// Whether every element of the fingerprint of `pruner` is within `tolerance` of `expected`.
     static bool fingerprintMatches(
         const PDX::ADSamplingPruner & pruner, const PdxRotationFingerprint & expected, float tolerance = PDX_ROTATION_FINGERPRINT_TOLERANCE);
 
 private:
-    PdxPrunerCache() = default;
+    struct Entry
+    {
+        PrunerPtr pruner;
+        size_t size_in_bytes = 0;
+    };
 
-    mutable std::mutex mutex;
-    std::unordered_map<Key, std::shared_future<PrunerPtr>, KeyHash> entries TSA_GUARDED_BY(mutex);
+    struct EntryWeight
+    {
+        size_t operator()(const Entry & entry) const { return entry.size_in_bytes; }
+    };
+
+    CacheBase<Key, Entry, KeyHash, EntryWeight> cache;
 };
 
 }

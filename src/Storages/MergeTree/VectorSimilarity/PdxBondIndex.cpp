@@ -63,7 +63,6 @@ public:
     [[nodiscard]] UInt32 dimensions() const override { return params.dimensions; }
     [[nodiscard]] size_t numVectors() const override { return index.getNumVectors(); }
     [[nodiscard]] size_t memoryUsageBytes() const override { return index.getInMemorySizeInBytes(); }
-    [[nodiscard]] PdxKernelVariant kernelVariant() const override { return PdxKernelVariant::Auto; }
 
     void build(const float * embeddings, size_t rows)
     {
@@ -120,8 +119,6 @@ public:
         if (shared_bound)
         {
             stats.shared_bound_seeded = shared_bound_seeded;
-            if (shared_bound_seeded)
-                shared_bound->seeded_granules.fetch_add(1, std::memory_order_relaxed);
             stats.shared_bound_tightened = shared_bound->merge(*result.distances);
         }
         return result;

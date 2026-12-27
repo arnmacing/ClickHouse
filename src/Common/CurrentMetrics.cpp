@@ -403,7 +403,8 @@
     M(HiveMetadataFilesCacheFiles, "Number of cached files in the hive metadata cache") \
     M(VectorSimilarityIndexCacheBytes, "Size of the vector similarity index cache in bytes") \
     M(VectorSimilarityIndexCacheCells, "Number of entries in the vector similarity index cache") \
-    M(VectorSimilarityIndexPdxPrunerCacheBytes, "Size of the ADSampling rotation matrices shared by the granules of the vector similarity indexes of method pdx, in bytes") \
+    M(VectorSimilarityIndexPdxPrunerCacheBytes, "Size of the cache for the rotation matrices of the vector similarity indexes of method pdx, in bytes") \
+    M(VectorSimilarityIndexPdxPrunerCacheCells, "Number of rotation matrices in the cache for the vector similarity indexes of method pdx") \
     M(TextIndexTokensCacheBytes, "Size of the text index tokens cache in bytes") \
     M(TextIndexTokensCacheCells, "Number of entries in the text index tokens cache") \
     M(TextIndexHeaderCacheBytes, "Size of the text index header cache in bytes") \

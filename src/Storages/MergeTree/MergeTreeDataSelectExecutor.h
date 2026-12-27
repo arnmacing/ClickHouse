@@ -387,9 +387,9 @@ public:
         MarkCache * mark_cache = nullptr;
         UncompressedCache * uncompressed_cache = nullptr;
         VectorSimilarityIndexCache * vector_similarity_index_cache = nullptr;
-        /// The pruning bound shared by the granules of a PDX vector similarity index, one per analysis; nullptr when
-        /// it is disabled (see `filterPartsByPrimaryKeyAndSkipIndexes`).
-        VectorSearchPruningState * vector_search_pruning_state = nullptr;
+        /// Per useful skip index: the pruning bound shared by the granules of a PDX vector similarity index, nullptr when it
+        /// is disabled (see `filterPartsByPrimaryKeyAndSkipIndexes`).
+        const std::vector<VectorSearchPruningStatePtr> & vector_search_pruning_states;
     };
 
     /// References into the caller's per-part state.

@@ -10402,6 +10402,10 @@ SELECT queries with LIMIT bigger than this setting cannot use vector similarity 
 The size of the dynamic candidate list when searching the vector similarity index, also known as 'ef_search'.
 )", 0, \
         {"24.10", 64, 256, "New setting. Previously, the value was optionally specified in CREATE INDEX and 64 by default."}) \
+    DECLARE(Bool, allow_experimental_pdx_vector_similarity_index, false, R"(
+Allows to create vector similarity indexes with the experimental methods `pdx` and `pdx_bond`.
+)", EXPERIMENTAL, \
+        {"26.11", false, false, "New setting to allow the experimental methods `pdx` and `pdx_bond` of the vector similarity index."}) \
     DECLARE(UInt64, vector_search_pdx_n_probe, 0, R"(
 The number of nearest clusters a search probes in every granule of a vector similarity index with method `pdx` (an IVF index).
 0 means the value from the index definition (the optional fourth argument of `vector_similarity('pdx', ...)`) and, if the
@@ -10414,8 +10418,10 @@ ignored by the methods `hnsw` and `pdx_bond`.
 Share the k-th best distance found so far between all granules and parts of a query that uses a vector similarity index
 with method `pdx` or `pdx_bond`, where k is the `LIMIT` of the query (multiplied by `vector_search_index_fetch_multiplier`
 when it applies). Every granule then prunes the vectors above the shared bound instead of only above its own k-th best
-distance, which skips most of the work in all granules but the first ones. The result is identical: the shared bound is
-never below the k-th nearest distance of the whole query, so every row of the final result survives in its granule.
+distance, which skips most of the work in all granules but the first ones. The shared bound is never below the k-th
+nearest distance of the whole query, so `pdx_bond`, which prunes exactly, returns the same result with and without it.
+The pruning of `pdx` is probabilistic (ADSampling) and starts earlier with the shared bound, so the recall can be slightly
+lower than without it, mostly with many small granules.
 The bound is used only when it is safe: it is disabled for queries with a WHERE or PREWHERE clause (post-filtering), for
 `FINAL`, for tables with patch parts and when a selected part has lightweight deletes. It has no effect on method `hnsw`.
 )", 0, \
@@ -10428,18 +10434,6 @@ inside the granule), so the index returns the nearest neighbours among the rows 
 setting off, and always for method `hnsw`, such a part is read without the vector index.
 )", 0, \
         {"26.11", true, true, "New setting for the pre-filter by primary key ranges of the PDX vector similarity indexes."}) \
-    DECLARE(VectorSearchPdxKernels, vector_search_pdx_kernels, VectorSearchPdxKernels::AUTO, R"(
-Which distance kernels of the cwida/PDX library the granules of a vector similarity index with method `pdx` are searched
-with. A research switch that separates the effect of SIMD from the effect of pruning on one binary. Possible values:
-- 'auto' - the kernels of the build: NEON on AArch64, AVX2 on x86-64-v3 and auto-vectorized loops.
-- 'scalar' - the scalar kernels of the library compiled without auto-vectorization.
-The variant is chosen when a granule is loaded into the vector similarity index cache, so it applies to the granules the
-query loads itself; a cached granule keeps the variant it was loaded with and the query reports the mismatch in the
-ProfileEvent `PDXSearchKernelVariantMismatch`. Run `SYSTEM DROP VECTOR SIMILARITY INDEX CACHE` before switching.
-Indexes are always built with the 'auto' kernels; the results of both variants are identical up to floating point
-rounding. The setting is ignored by the methods `hnsw` and `pdx_bond`.
-)", 0, \
-        {"26.11", "auto", "auto", "New setting for the distance kernels (auto-vectorized or scalar) of the `pdx` vector similarity index."}) \
     DECLARE(Bool, vector_search_with_rescoring, false, R"(
 If ClickHouse performs rescoring for queries that use the vector similarity index.
 Without rescoring, the vector similarity index returns the rows containing the best matches directly.

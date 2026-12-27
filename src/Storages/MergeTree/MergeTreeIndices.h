@@ -187,7 +187,7 @@ public:
     /// If VectorSearchParameters::return_distances = true, then the distances are returned as well.
     /// `context` carries the per-query inputs of the search that are not part of the condition (the pruning bound
     /// shared by the granules of the query, a pre-filter); methods that cannot use them ignore it.
-    [[nodiscard]] virtual NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr /*granule*/, const VectorSearchGranuleContext & /*context*/ = {}) const
+    [[nodiscard]] virtual NearestNeighbours calculateApproximateNearestNeighbors(MergeTreeIndexGranulePtr /*granule*/, const VectorSearchGranuleContext & /*context*/) const
     {
         throw Exception(ErrorCodes::LOGICAL_ERROR, "calculateApproximateNearestNeighbors is not implemented for non-vector-similarity indexes");
     }
@@ -472,6 +472,8 @@ void bloomFilterIndexValidator(const IndexDescription & index, bool attach, cons
 
 #if USE_USEARCH
 MergeTreeIndexPtr vectorSimilarityIndexCreator(StorageMetadataPtr metadata_snapshot, const IndexDescription & index, const MergeTreeSettings & settings);
+/// Whether the index uses a method that needs `allow_experimental_pdx_vector_similarity_index`.
+bool isExperimentalVectorSimilarityIndex(const IndexDescription & index);
 void vectorSimilarityIndexValidator(const IndexDescription & index, bool attach, const MergeTreeSettings & settings);
 #endif
 
