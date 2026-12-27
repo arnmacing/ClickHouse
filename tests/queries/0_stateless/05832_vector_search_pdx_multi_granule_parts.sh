@@ -10,7 +10,8 @@
 # part are planted neighbours of the reference vector (ref + 1e-3 * noise), the other rows are uniform noise. The
 # search with the index must return exactly the 12 planted rows, like the exact scan, with the default number of probes
 # and with all clusters probed. After OPTIMIZE TABLE ... FINAL the index granules are rebuilt by the merge (one part,
-# five granules) and the result must be the same.
+# five granules) and the result must be the same. The merge is horizontal: a vertical one keeps the mark boundaries of the
+# source parts, which gives six granules.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -59,7 +60,8 @@ $CLICKHOUSE_CLIENT -nmq "
     )
     ENGINE = MergeTree
     ORDER BY id
-    SETTINGS index_granularity = 8192, index_granularity_bytes = '10Mi', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+    SETTINGS index_granularity = 8192, index_granularity_bytes = '10Mi', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0,
+        enable_vertical_merge_algorithm = 0;
 
     SYSTEM STOP MERGES tab_pdx_parts;
 "
